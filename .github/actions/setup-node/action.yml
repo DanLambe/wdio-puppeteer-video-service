@@ -1,0 +1,43 @@
+name: Set up the repository Node.js toolchain
+description: Use the latest patch on the requested Node line and the project's pinned npm.
+inputs:
+  node-version:
+    description: Node.js release line
+    default: '26.x'
+  registry-url:
+    description: npm registry for trusted publishing
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        check-latest: true
+        registry-url: ${{ inputs.registry-url }}
+        package-manager-cache: false
+
+    # Node 26 ships without Corepack. Bootstrap outside the checkout so the
+    # bundled npm can install it before the project's devEngines checks apply.
+    - name: Install Corepack
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      # setup-node writes publishing credentials to runner.temp/.npmrc.
+      # Keep both project and user config separate for this public install.
+      env:
+        NODE_AUTH_TOKEN: ''
+        NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/tools/empty.npmrc
+      run: |
+        mkdir -p tools
+        : > tools/empty.npmrc
+        npm install --prefix tools --ignore-scripts --no-audit --no-fund --no-save corepack@0.37.0
+        # PowerShell consumes npm's -- separator in .ps1 scripts. Use the .cmd shim.
+        rm -f tools/node_modules/.bin/corepack.ps1
+        node -p "require('node:path').resolve('tools/node_modules/.bin')" >> "$GITHUB_PATH"
+
+    - name: Show Toolchain Versions
+      shell: bash
+      run: |
+        node --version
+        corepack --version
+        corepack npm --version

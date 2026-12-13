@@ -170,7 +170,7 @@ offline. The service removes its own working files when the run ends.
 
 ## Prerequisites
 
-- Node.js 24 is certified. Newer versions are permitted by the package engine range and supported on a best-effort basis.
+- Node.js 26.12.1 or newer, or Node.js 24.22.1 through 24.x. CI targets the latest 26.x and checks compatibility on the latest 24.x.
 - WebdriverIO `>=10.1.0 <11` using `runner: 'local'`. For WebdriverIO 9, use
   1.x ([details](./SUPPORT.md#webdriverio-9)).
 - Puppeteer Core `>=25.0.2 <26`
@@ -191,9 +191,10 @@ validation covers 4.4 and the bundled `ffmpeg-static` build. Recordings are
 VP9 in 4:2:0 color (`yuv420p`), the profile browsers, Safari and hardware
 decoders all play.
 
-This package does not install FFmpeg automatically for end users. Repository
-development uses the Node and npm versions declared in `package.json`; run npm
-commands through `corepack npm`.
+This package does not install FFmpeg automatically for end users. For repository
+development, use the latest Node.js 26.x or 24.x and run `corepack npm` to
+select the npm version in `package.json`. Node.js 26 no longer bundles Corepack.
+If needed, install it with `npm install --global corepack@0.37.0`.
 
 ## Option Reference
 

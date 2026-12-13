@@ -33,8 +33,11 @@ const readFoldedRun = (workflow: string, stepName: string): string => {
   return (step?.[1] ?? '').replace(/\s+/gu, ' ').trim()
 }
 
-const readMinimumPeers = (workflow: string): string => {
-  const block = /MINIMUM_SUPPORTED_PEERS: >-\n((?: {4}.+\n)+)/u.exec(workflow)
+const readPeers = (workflow: string, leg: 'MINIMUM' | 'LATEST'): string => {
+  const block = new RegExp(
+    `${leg}_SUPPORTED_PEERS: >-\\n((?: {4}.+\\n)+)`,
+    'u',
+  ).exec(workflow)
   return (block?.[1] ?? '').replace(/\s+/gu, ' ').trim()
 }
 
@@ -140,6 +143,12 @@ describe('install script policy in CI', () => {
       'edge',
     ])
     for (const [name, job] of lockFreeJobs) {
+      if (name !== 'support-floor') {
+        expect(job, name).toMatch(
+          /npm install --no-save --ignore-scripts\n +\$\{\{ env.LATEST_SUPPORTED_PEERS \}\}/u,
+        )
+        expect(job, name).toContain('run: corepack npm run check:latest-wdio')
+      }
       const lastInstall = job.lastIndexOf('npm install --no-save')
       const check = job.indexOf('npm run check:install-scripts')
       const rebuild = job.indexOf('npm rebuild')
@@ -169,10 +178,12 @@ describe('install script policy in CI', () => {
     expect(drift).toMatch(/^ {2}schedule:\n {4}- cron: /mu)
     expect(drift).toContain('  workflow_dispatch:')
     expect(drift).toMatch(/^permissions:\n {2}contents: read$/mu)
-    expect(readMinimumPeers(drift)).not.toBe('')
-    expect(readMinimumPeers(drift)).toBe(readMinimumPeers(validation))
+    for (const leg of ['MINIMUM', 'LATEST'] as const) {
+      expect(readPeers(drift, leg)).not.toBe('')
+      expect(readPeers(drift, leg)).toBe(readPeers(validation, leg))
+    }
     const latest = readFoldedRun(drift, 'Install Latest Supported Peers')
-    expect(latest).toContain('webdriverio@10')
+    expect(latest).toMatch(/\$\{\{ env.LATEST_SUPPORTED_PEERS \}\}/u)
     expect(latest).toBe(
       readFoldedRun(validation, 'Install Latest Supported Peers'),
     )

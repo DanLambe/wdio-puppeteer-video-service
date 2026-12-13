@@ -1,6 +1,5 @@
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -287,50 +286,28 @@ describe('verifyNpmSignatures retry behavior', () => {
 })
 
 describe('verify-npm-signatures CLI execution and CI wiring', () => {
-  it('runs directly under Node without tsx using npm_execpath', async () => {
-    const tempDir = await fs.mkdtemp(
-      path.join(os.tmpdir(), 'wdio-video-sig-audit-'),
-    )
-    try {
-      const fakeNpmPath = path.join(tempDir, 'fake-npm.mjs')
-      await fs.writeFile(
-        fakeNpmPath,
-        [
-          "const args = process.argv.slice(2).join(' ')",
-          "if (args !== 'audit signatures') {",
-          "  process.stderr.write('unexpected args: ' + args + '\\n')",
-          '  process.exit(2)',
-          '}',
-          "process.stdout.write('audited 10 packages in 1s\\n')",
-        ].join('\n'),
-      )
-
+  // On Windows an inherited NPM_EXECPATH can win over npm_execpath when
+  // spawning a child and send this test to the live registry.
+  it.each([
+    { code: 0, output: 'audited 10 packages in 1s' },
+    { code: 1, output: 'invalid attestation' },
+  ])(
+    'forwards npm output and exit code $code under plain Node',
+    ({ code, output }) => {
       const run = spawnSync(process.execPath, [scriptPath], {
         encoding: 'utf8',
-        env: { ...process.env, npm_execpath: fakeNpmPath },
+        env: {
+          npm_execpath: path.resolve('tests/fixtures/signature-audit.mjs'),
+          AUDIT_FIXTURE_EXIT: String(code),
+        },
+        timeout: 4_000,
         windowsHide: true,
       })
-
       expect(run.error).toBeUndefined()
-      expect(run.status).toBe(0)
-      expect(run.stdout).toContain('audited 10 packages in 1s')
-
-      await fs.writeFile(
-        fakeNpmPath,
-        "process.stdout.write('1 package has an invalid attestation\\n')\nprocess.exitCode = 1\n",
-      )
-      const failed = spawnSync(process.execPath, [scriptPath], {
-        encoding: 'utf8',
-        env: { ...process.env, npm_execpath: fakeNpmPath },
-        windowsHide: true,
-      })
-      expect(failed.error).toBeUndefined()
-      expect(failed.status).toBe(1)
-      expect(failed.stdout).toContain('invalid attestation')
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true })
-    }
-  })
+      expect(run.status, run.stderr).toBe(code)
+      expect(run.stdout).toContain(output)
+    },
+  )
 
   it('wires package.json and CI signature verification steps to the retry helper', async () => {
     const [packageText, prChecks, publishWorkflow] = await Promise.all([

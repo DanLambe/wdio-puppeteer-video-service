@@ -7,6 +7,7 @@ import path from 'node:path'
 import { finished } from 'node:stream/promises'
 import { parseArgs } from 'node:util'
 import { startPipelineFixture } from '../../scripts/bench/pipeline/fixture.js'
+import { checkLatestWdio } from '../../scripts/check-latest-wdio.js'
 import { parsePackResult } from '../../scripts/check-packed-consumer.js'
 import { isVideoManifest, type ManifestEntryV1 } from '../../src/manifest.js'
 import { readFfmpegVersion } from '../../src/service/ffmpeg.js'
@@ -163,6 +164,9 @@ try {
   const peerTree = npm(['ls', '--all', '--json'])
   await fs.writeFile(path.join(resultsDir, 'peer-tree.json'), peerTree)
   const resolvedPeers = readResolvedPeers(peerTree)
+  if (values.peers === 'latest') {
+    await checkLatestWdio(consumer)
+  }
   console.log(
     `[consumer] Resolved peers: ${Object.entries(resolvedPeers)
       .map(([name, version]) => `${name}@${version}`)

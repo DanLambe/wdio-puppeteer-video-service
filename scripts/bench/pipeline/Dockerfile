@@ -1,4 +1,5 @@
-FROM node:24.18.0-bookworm
+FROM node:26.14.0-bookworm
+RUN npm install --global --ignore-scripts --no-audit --no-fund corepack@0.37.0
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates fonts-liberation fonts-noto-color-emoji libasound2 libatk-bridge2.0-0 libatk1.0-0 \
     libcups2 libdbus-1-3 libdrm2 libgbm1 libgtk-3-0 libnspr4 libnss3 libx11-xcb1 \

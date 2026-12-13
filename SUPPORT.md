@@ -2,7 +2,10 @@
 
 ## Supported 2.x environment
 
-- Node.js 24 is the certified runtime. Newer versions are permitted by `engines.node` and supported on a best-effort basis; they are not part of the release certification matrix.
+- Node.js `^24.22.1 || >=26.12.1`, matching the Node 24 and 26 minimums for
+  WebdriverIO 10.2. The full pipeline runs on the latest Node 26.x. Release
+  validation also runs Core and installed-package checks with the latest
+  Node 24.x on Ubuntu and Windows. Later majors are best-effort.
 - WebdriverIO `>=10.1.0 <11`. For WebdriverIO 9, use 1.x; see
   [WebdriverIO 9](#webdriverio-9).
 - Puppeteer Core `>=25.0.2 <26`
@@ -35,7 +38,8 @@ WebdriverIO and Chromium details that are not public API: a top-level browsing
 context's id equals its CDP target id, and WebdriverIO keeps track of its
 current window. If a context's id is not a target id, the service finds its page
 by injecting a short-lived marker into that context instead. Each pull request
-installs the newest WebdriverIO 10 and Puppeteer 25 and checks which tab each
+installs the newest WebdriverIO 10 and Puppeteer 25 eligible under the
+repository's two-day release delay and checks which tab each
 recorded segment shows, so a WebdriverIO release that changes either detail
 fails the next pull request's checks.
 

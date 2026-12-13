@@ -31,12 +31,12 @@
     }
   },
   "engines": {
-    "node": ">=24"
+    "node": "^24.22.1 || >=26.12.1"
   },
   "devEngines": {
     "runtime": {
       "name": "node",
-      "version": "^24.15.0",
+      "version": "^24.22.1 || ^26.12.1",
       "onFail": "error"
     },
     "packageManager": {
@@ -124,6 +124,7 @@
     "audit:fix": "corepack npm audit fix --package-lock-only --ignore-scripts",
     "audit:fix:latest": "corepack npm audit fix --package-lock-only --ignore-scripts --min-release-age=0",
     "check:install-scripts": "tsx scripts/check-install-scripts.ts",
+    "check:latest-wdio": "node scripts/check-latest-wdio.ts",
     "lint": "biome check",
     "format": "biome format --write",
     "bench:pipeline": "tsx scripts/bench/pipeline.ts",
