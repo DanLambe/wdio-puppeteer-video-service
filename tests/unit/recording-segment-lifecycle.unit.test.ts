@@ -273,7 +273,6 @@ const createReportingCoordinator = (
       completeCurrent,
       recordResult: async () => {},
       recordSkippedEntity: async () => 'entry',
-      setCurrentAttempt: () => {},
     },
   })
   const endFailedTest = () =>

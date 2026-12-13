@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
@@ -12,7 +13,11 @@ import {
 import { assertManifestMediaDimensions } from '../utils/manifest-media-assertions.js'
 import { decodeColorTimeline } from '../utils/media-timeline.js'
 import { assertOfflineReportInBrowser } from '../utils/offline-report-browser.js'
-import { segmentPartNumber, terminalColor } from '../utils/segment-colors.js'
+import {
+  dominantColor,
+  segmentPartNumber,
+  terminalColor,
+} from '../utils/segment-colors.js'
 import {
   findTabProvenanceProblems,
   readEntryTabs,
@@ -257,15 +262,41 @@ const assertTailFrameEntries = async (
   console.log('[e2e:advanced] tail-frame: every part ends on its last paint.')
 }
 
-// Both tests fail, so both are kept: the first stopped at its session reload,
-// the second recorded on the reloaded session. Each entry lists the files on
-// disk and its test's result.
-// Spec scope: the reload ends the first spec recording, which is kept and
-// takes the failure that follows; the second test's failure keeps the
-// recording that started after the reload.
+const readReportCards = async (resultsDir: string): Promise<string[]> => {
+  const html = await readFile(
+    path.join(resultsDir, 'video-report.html'),
+    'utf8',
+  )
+  return html.match(/<article\b[\s\S]*?<\/article>/gu) ?? []
+}
+
+const assertGroupedSpecReport = async (resultsDir: string): Promise<void> => {
+  const cards = await readReportCards(resultsDir)
+  assert.equal(cards.length, 3)
+  const videos = (await readdir(resultsDir)).filter((name) =>
+    /\.(?:webm|mp4)$/u.test(name),
+  )
+  assert.equal(videos.length, 1)
+  const groupedTitle =
+    '<h2>shares the recording from the first file in its group</h2>'
+  assert.equal(cards.filter((card) => card.includes(groupedTitle)).length, 1)
+  for (const card of cards) {
+    const file = card.includes(groupedTitle) ? 'grouped' : 'recording'
+    assert.ok(
+      card.includes(
+        `data-spec="tests/advanced/specs/spec-level-${file}.spec.ts"`,
+      ),
+    )
+    assert.ok(card.includes(`<source src="./${videos[0]}"`))
+  }
+}
+
+// A reload splits the spec recording. Only the two tests that ran have media.
 const assertSessionReloadSpecEntries = async (
   resultsDir: string,
+  ffmpegPath: string | undefined,
 ): Promise<void> => {
+  assert.ok(ffmpegPath, 'The session reload check requires FFmpeg')
   const manifestValue: unknown = JSON.parse(
     await readFile(path.join(resultsDir, 'manifest.json'), 'utf8'),
   )
@@ -297,10 +328,45 @@ const assertSessionReloadSpecEntries = async (
       `[e2e:advanced] session-reload-spec should keep two failed spec recordings with one video each, got ${JSON.stringify({ videos, entries: entries.map((entry) => ({ scope: entry.scope, result: entry.result, capture: entry.capture })) })}`,
     )
   }
+  const cards = await readReportCards(resultsDir)
+  assert.equal(cards.length, 3, 'Expected both failures and the pending test')
+  const skipped = cards.find((card) =>
+    card.includes('<h2>skips between session recordings</h2>'),
+  )
+  assert.ok(skipped)
+  assert.match(skipped, /data-status="(?:skipped|pending)"/u)
+  assert.match(skipped, /No spec recording was active/u)
+  assert.doesNotMatch(skipped, /<video|<source/u)
+  assert.equal(new Set(listed).size, 2)
+  const passthrough = resolveTimestampPassthroughArgs(
+    await readFfmpegVersion(ffmpegPath),
+  )
+  for (const [index, title] of reloadTitles.entries()) {
+    const card = cards.find((value) => value.includes(`<h2>${title}</h2>`))
+    assert.ok(card, `Missing report card for ${title}`)
+    const sources = [...card.matchAll(/<source src="\.\/([^"]+)"/gu)].map(
+      (match) => match[1],
+    )
+    assert.deepEqual(sources, [listed[index]], title)
+    const [source] = sources
+    assert.ok(source)
+    const { spans } = decodeColorTimeline(
+      ffmpegPath,
+      path.join(resultsDir, source),
+      30,
+      passthrough,
+    )
+    assert.equal(dominantColor(spans), index === 0 ? 'red' : 'green', title)
+  }
   console.log(
-    '[e2e:advanced] session-reload-spec: both spec recordings are kept and listed.',
+    '[e2e:advanced] session-reload-spec: each test links its own recording.',
   )
 }
+
+const reloadTitles = [
+  'should keep the video recorded before a mid-test session reload',
+  'should record the next test on the reloaded session',
+]
 
 const assertSessionReloadEntries = async (
   resultsDir: string,
@@ -317,10 +383,7 @@ const assertSessionReloadEntries = async (
   const listed = new Set<string>()
   // One segment each: the new session's own setup commands, sent before
   // onReload, never start a segment of the reloading test.
-  for (const title of [
-    'should keep the video recorded before a mid-test session reload',
-    'should record the next test on the reloaded session',
-  ]) {
+  for (const title of reloadTitles) {
     const entry = entries.find((candidate) => candidate.test?.name === title)
     const segments = entry?.capture.segments ?? []
     if (
@@ -472,8 +535,14 @@ const runMode = async (
   if (mode === 'session-reload') {
     await assertSessionReloadEntries(resultsDir)
   }
+  if (mode === 'spec-level' && environment.ffmpegDetection.available) {
+    await assertGroupedSpecReport(resultsDir)
+  }
   if (mode === 'session-reload-spec') {
-    await assertSessionReloadSpecEntries(resultsDir)
+    await assertSessionReloadSpecEntries(
+      resultsDir,
+      environment.ffmpegDetection.resolvedPath,
+    )
   }
   if (mode === 'tail-frame') {
     await assertTailFrameEntries(

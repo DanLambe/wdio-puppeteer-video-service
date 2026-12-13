@@ -10,6 +10,11 @@ describe('Advanced E2E - Session reload', () => {
     throw new Error('This test intentionally fails after its session reloads.')
   })
 
+  if (process.env.WDIO_ADVANCED_MODE === 'session-reload-spec') {
+    // No beforeTest runs for this pending case between the two recordings.
+    it.skip('skips between session recordings', () => {})
+  }
+
   it('should record the next test on the reloaded session', async () => {
     await browser.url('/color/green')
     await browser.pause(800)

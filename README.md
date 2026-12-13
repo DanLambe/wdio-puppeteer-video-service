@@ -710,7 +710,11 @@ The optional reporter writes one fragment per WDIO worker. After Manifest v1 is
 aggregated, the service joins outcomes to captures by run, worker, normalized
 spec/test identity, and attempt, then creates `outputDir/video-report.html` and
 removes the run's fragments (`outputDir/.wdio-video-report/<run>`). If the
-report cannot be written, the fragments stay for diagnosis.
+launcher cannot read a fragment or write the report, the fragments stay for
+diagnosis. With spec scope, tests in grouped files share the worker's
+recording. After a session reload, the test that triggered it keeps the
+earlier recording. Tests skipped before recording resumes have no video.
+Cucumber steps share their scenario's video.
 Full test identities are matched first across the whole run, so a short title
 never takes a capture that another outcome identifies exactly. A short-title
 fallback then requires one side to lack a fuller identity and exactly one
@@ -724,7 +728,8 @@ are listed with `capture: skipped` and the reason, without a diagnostic. The rep
 status, spec, browser, and retry filters, a search box over test names, specs,
 browsers and error messages, a count and total size of its videos, a link to
 `manifest.json`, inline playback, diagnostics, and error details. In a report
-with more than 20 videos, each loads only when played. When a recording used more than one segment, each video is
+with more than 20 video players, each loads only when played. The summary
+counts shared files once. When a recording used more than one segment, each video is
 labelled with its tab, such as "Tab 2 · test command". A merged video lists its
 tab sequence, such as "Tabs 1 → 2 → 1".
 

@@ -40,7 +40,6 @@ export interface RecordingManifestPort {
     input: ManifestEntityInput,
     options: { readonly reason: string; readonly result: ManifestResult },
   ): Promise<string>
-  setCurrentAttempt(attempt: number): void
 }
 
 export interface RecordingAllurePort {
@@ -236,6 +235,7 @@ export class WorkerRecordingCoordinator
         test: entity.manifestTest,
         scope: this.options.recording.scope,
         specPaths: [...this.specPaths],
+        attempt: this.resolveAttempt(entity).effectiveRetryCount + 1,
       },
       {
         reason: PARALLEL_MODE_UNSUPPORTED_REASON,
@@ -247,10 +247,12 @@ export class WorkerRecordingCoordinator
   private async beginSerializedEntity(entity: RecordingEntity): Promise<void> {
     const manifestEntryAlreadyActive =
       this.isSpecScope && !!this.manifest?.currentEntryId
+    const retryContext = this.resolveAttempt(entity)
     await this.manifest?.beginEntity({
       test: entity.manifestTest,
       scope: this.options.recording.scope,
       specPaths: [...this.specPaths],
+      attempt: retryContext.effectiveRetryCount + 1,
     })
 
     const eligibility = evaluateRecordingEligibility(
@@ -267,7 +269,11 @@ export class WorkerRecordingCoordinator
       )
       return
     }
-    await this.startEligibleEntity(entity, manifestEntryAlreadyActive)
+    await this.startEligibleEntity(
+      entity,
+      manifestEntryAlreadyActive,
+      retryContext,
+    )
   }
 
   private async endSerializedEntity(
@@ -309,17 +315,19 @@ export class WorkerRecordingCoordinator
     this.specHadFailure = false
   }
 
+  private resolveAttempt(entity: RecordingEntity): ResolvedRetryContext {
+    return resolveRecordingAttempt({
+      entity,
+      inferredEntityRetry: this.consumeInferredRetry(entity),
+      specFileRetryAttempt: this.specFileRetryAttempt,
+    })
+  }
+
   private async startEligibleEntity(
     entity: RecordingEntity,
     manifestEntryAlreadyActive: boolean,
+    retryContext: ResolvedRetryContext,
   ): Promise<void> {
-    const inferredEntityRetry = this.consumeInferredRetry(entity)
-    const retryContext = resolveRecordingAttempt({
-      entity,
-      inferredEntityRetry,
-      specFileRetryAttempt: this.specFileRetryAttempt,
-    })
-    this.manifest?.setCurrentAttempt(retryContext.effectiveRetryCount + 1)
     const decision = decideRecordingStart({
       attempts: this.options.recording.attempts,
       entity,
@@ -387,10 +395,6 @@ export class WorkerRecordingCoordinator
   }
 
   private consumeInferredRetry(entity: RecordingEntity): number | undefined {
-    const retryTrackingKey = createRetryTrackingKey(entity)
-    const inferredRetry = this.entityAttemptCount.get(retryTrackingKey) ?? 0
-    this.entityAttemptCount.set(retryTrackingKey, inferredRetry + 1)
-
     if (entity.explicitFrameworkRetry !== undefined) {
       // Mocha reports its own attempt number, so repeated executions of an
       // identically named entity must not be inferred as retries.
@@ -401,6 +405,9 @@ export class WorkerRecordingCoordinator
     // per-entity execution count is the only available signal. Track it for
     // every `recording.attempts` mode so retention, manifest attempts, and
     // reporter joins observe the same attempt.
+    const retryTrackingKey = createRetryTrackingKey(entity)
+    const inferredRetry = this.entityAttemptCount.get(retryTrackingKey) ?? 0
+    this.entityAttemptCount.set(retryTrackingKey, inferredRetry + 1)
     return inferredRetry
   }
 

@@ -27,9 +27,9 @@ export const renderStaticVideoReport = (model: ReportModel): string => {
   ]
   const specs = uniqueSorted(model.items.map((item) => item.spec))
   const browsers = uniqueSorted(model.items.map((item) => item.browser))
-  const videos = collectRetainedVideos(model.items)
+  const { videos, playerCount } = collectRetainedVideos(model.items)
   const preload: VideoPreload =
-    videos.length > EAGER_METADATA_VIDEO_LIMIT ? 'none' : 'metadata'
+    playerCount > EAGER_METADATA_VIDEO_LIMIT ? 'none' : 'metadata'
   const cards = model.items
     .map((item) => renderReportItem(item, preload))
     .join('\n')
@@ -73,17 +73,19 @@ export const renderStaticVideoReport = (model: ReportModel): string => {
 `
 }
 
-/** Each available video once, as a report may list one file twice. */
-const collectRetainedVideos = (items: readonly ReportItem[]): ReportMedia[] => {
+/** Each player can request metadata, even when several share one file. */
+const collectRetainedVideos = (items: readonly ReportItem[]) => {
   const byPath = new Map<string, ReportMedia>()
+  let playerCount = 0
   for (const item of items) {
     for (const media of item.media) {
       if (media.available) {
+        playerCount++
         byPath.set(media.path, media)
       }
     }
   }
-  return [...byPath.values()]
+  return { videos: [...byPath.values()], playerCount }
 }
 
 const renderVideoSummary = (

@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
-import type { RunnerStats, TestStats } from '@wdio/reporter'
+import type { RunnerStats, SuiteStats, TestStats } from '@wdio/reporter'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import WdioPuppeteerVideoLauncher from '../../src/launcher.js'
 import type {
@@ -31,6 +31,7 @@ import {
   assignManifestRunContext,
   assignManifestWorkerContext,
   createManifestRunContext,
+  ManifestWorkerRecorder,
   readManifestRunContext,
 } from '../../src/service/manifest-runtime.js'
 
@@ -396,6 +397,134 @@ describe('WdioPuppeteerVideoReporter', () => {
       }),
     ])
   })
+
+  it.each(['parentUid', 'suite membership'])(
+    'resolves overlapping Cucumber steps by %s',
+    async (source) => {
+      const outputDir = await createTempDir()
+      const context = await createManifestRunContext(outputDir)
+      const config = {}
+      assignManifestRunContext(config, context)
+      assignManifestWorkerContext(config, '0-0', { specFileRetryAttempt: 1 })
+      const reporter = new WdioPuppeteerVideoReporter({ outputDir })
+      const runner = {
+        cid: '0-0',
+        config,
+        specs: ['parallel.feature'],
+        capabilities: { browserName: 'chrome' },
+        start: new Date(),
+      } as unknown as RunnerStats
+      reporter.onRunnerStart(runner)
+      const step = {
+        uid: 'red-step',
+        title: 'open tab',
+        state: 'failed',
+        duration: 5,
+        ...(source === 'parentUid' ? { parentUid: 'red' } : {}),
+      } as TestStats
+      const red = {
+        uid: 'red',
+        type: 'scenario',
+        title: 'red scenario',
+        retries: 0,
+        tests: [step],
+      }
+      const blue = {
+        uid: 'blue',
+        type: 'scenario',
+        title: 'blue scenario',
+        retries: 2,
+        tests: [],
+      }
+      for (const suite of [red, blue]) {
+        reporter.suites[suite.uid] = suite as never
+        reporter.currentSuites.push(suite as never)
+      }
+      reporter.onTestFail(step)
+      reporter.onTestEnd(step)
+      red.retries++
+      reporter.onTestFail(step)
+      reporter.onTestEnd(step)
+      reporter.onRunnerEnd(runner)
+      await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
+      const { fragments } = await readReporterFragments(
+        outputDir,
+        context.runId,
+      )
+      expect(fragments[0]?.outcomes).toMatchObject([
+        { attempt: 2, test: { containerName: 'red scenario' } },
+        {
+          attempt: 2,
+          scenarioRetry: 1,
+          test: { containerName: 'red scenario' },
+        },
+      ])
+    },
+  )
+
+  it.each(['onSuiteEnd', 'onSuiteRetry'] as const)(
+    'keeps a closed recording through every step until %s',
+    async (event) => {
+      const outputDir = await createTempDir()
+      const context = await createManifestRunContext(outputDir)
+      const config = {}
+      assignManifestRunContext(config, context)
+      const cid = '0-0'
+      const specs = ['reload.feature']
+      const runner = {
+        cid,
+        config,
+        specs,
+        capabilities: { browserName: 'chrome' },
+        start: new Date(),
+      } as unknown as RunnerStats
+      const reporter = new WdioPuppeteerVideoReporter({ outputDir })
+      reporter.onRunnerStart(runner)
+      const recorder = new ManifestWorkerRecorder({
+        context,
+        cid,
+        framework: 'cucumber',
+      })
+      const id = await recorder.beginEntity({ scope: 'spec', specPaths: specs })
+      const scenario = {
+        type: 'scenario',
+        uid: 'scenario',
+        title: 'session reload',
+      } as SuiteStats
+      reporter.suites[scenario.uid] = scenario
+      const step = (uid: string) =>
+        ({
+          uid,
+          parentUid: scenario.uid,
+          title: uid,
+          state: 'passed',
+          duration: 1,
+        }) as TestStats
+      reporter.onTestPass(step('before'))
+      await recorder.completeCurrent({
+        decision: 'recorded',
+        result: 'unknown',
+      })
+      reporter.onTestPass(step('during'))
+      reporter.onTestPass(step('after'))
+      reporter[event](scenario)
+      reporter.onTestSkip({
+        uid: 'next',
+        title: 'skipped',
+        state: 'skipped',
+        duration: 0,
+      } as TestStats)
+      reporter.onRunnerEnd(runner)
+      await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
+      const { fragments } = await readReporterFragments(
+        outputDir,
+        context.runId,
+      )
+      expect(
+        fragments[0]?.outcomes.map((outcome) => outcome.specEntryId),
+      ).toEqual([id, id, id, null])
+    },
+  )
 
   it('counts a Cucumber scenario retry that only the enclosing suite reports', async () => {
     const outputDir = await createTempDir()

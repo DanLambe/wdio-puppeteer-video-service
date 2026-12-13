@@ -125,10 +125,11 @@ export const readReporterFragments = async (
     if (!fileName.endsWith('.json')) {
       continue
     }
+    // A read error can be transient. Let publication fail so the launcher
+    // keeps this run's fragments for recovery.
+    const contents = await fs.readFile(path.join(fragmentDir, fileName), 'utf8')
     try {
-      const parsed = JSON.parse(
-        await fs.readFile(path.join(fragmentDir, fileName), 'utf8'),
-      ) as unknown
+      const parsed = JSON.parse(contents) as unknown
       if (!isReporterFragment(parsed, runId)) {
         invalidFiles.push(fileName)
         continue
@@ -195,6 +196,13 @@ const isReporterOutcome = (
   const errors = outcome.errors as unknown[] | undefined
   return (
     typeof outcome.uid === 'string' &&
+    (outcome.specEntryId === undefined ||
+      outcome.specEntryId === null ||
+      (typeof outcome.specEntryId === 'string' &&
+        outcome.specEntryId.length > 0)) &&
+    (outcome.scenarioRetry === undefined ||
+      (Number.isSafeInteger(outcome.scenarioRetry) &&
+        (outcome.scenarioRetry as number) > 0)) &&
     outcome.runId === expectedRunId &&
     outcome.cid === expectedCid &&
     typeof outcome.spec === 'string' &&

@@ -293,7 +293,6 @@ const createEntityCoordinator = (
       completeCurrent: manifest.completeCurrent,
       recordResult: async () => {},
       recordSkippedEntity: async () => 'entry',
-      setCurrentAttempt: () => {},
     },
   })
   return coordinator

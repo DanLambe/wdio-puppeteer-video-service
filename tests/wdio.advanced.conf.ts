@@ -126,6 +126,7 @@ const modeSpecs: Record<AdvancedMode, string[]> = {
   ],
   'spec-level': [
     path.resolve('tests/advanced/specs/spec-level-recording.spec.ts'),
+    path.resolve('tests/advanced/specs/spec-level-grouped.spec.ts'),
   ],
   'no-segment': [
     path.resolve('tests/advanced/specs/no-window-segment.spec.ts'),
@@ -622,7 +623,7 @@ export const config: WebdriverIO.Config = {
   runner: 'local',
   baseUrl: requireFixtureBaseUrl(),
   tsConfigPath: './tsconfig.spec.json',
-  specs: modeSpecs[mode],
+  specs: mode === 'spec-level' ? [modeSpecs[mode]] : modeSpecs[mode],
   maxInstances: modeInstances[mode] ?? 1,
   capabilities: [
     {

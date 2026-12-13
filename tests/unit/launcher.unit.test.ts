@@ -800,6 +800,27 @@ describe('reporter fragments after the report', () => {
     ).toEqual(['other-run'])
   })
 
+  it('preserves every fragment and the prior report when one input cannot be read', async () => {
+    const outputDir = await createTempDir()
+    const { launcher, writeLog } = await prepare(outputDir)
+    const report = path.join(outputDir, 'video-report.html')
+    await fs.writeFile(report, 'previous report')
+    const fragment = fragmentFor('current-run')
+    const source = await writeReporterFragment(outputDir, fragment)
+    // Reading a directory as a fragment fails on Windows and Linux.
+    const unreadable = path.join(path.dirname(source), 'locked.json')
+    await fs.mkdir(unreadable)
+    await launcher.onComplete(0)
+    expect(await fs.readFile(report, 'utf8')).toBe('previous report')
+    expect(JSON.parse(await fs.readFile(source, 'utf8'))).toEqual(fragment)
+    expect((await fs.stat(unreadable)).isDirectory()).toBe(true)
+    expect(
+      writeLog.mock.calls.some((call) =>
+        String(call[2]).includes('Failed to generate'),
+      ),
+    ).toBe(true)
+  })
+
   it('keeps the fragments when the report could not be written', async () => {
     const outputDir = await createTempDir()
     const { launcher } = await prepare(outputDir, {

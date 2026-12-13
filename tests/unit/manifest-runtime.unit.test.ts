@@ -24,6 +24,10 @@ import {
   readManifestRunContext,
 } from '../../src/service/manifest-runtime.js'
 import type { MediaDimensions } from '../../src/service/media-metadata.js'
+import {
+  noteSpecEntry,
+  trackSpecEntry,
+} from '../../src/service/spec-association.js'
 
 const tempDirs: string[] = []
 
@@ -458,11 +462,13 @@ describe('manifest runtime', () => {
       test: { title: 'interrupted', file: 'specs/interrupted.ts' },
       scope: 'test',
       specPaths: [],
+      attempt: 2,
     })
     await recorder.flush()
 
     const manifest = await aggregateManifestRun(context, 1)
     expect(firstEntry(manifest)).toMatchObject({
+      attempt: 2,
       result: 'unknown',
       capture: {
         decision: 'failed',
@@ -470,6 +476,51 @@ describe('manifest runtime', () => {
       },
       processing: { outcome: 'failed', operation: 'capture' },
     })
+  })
+
+  it('isolates active spec associations by run and worker and stops tracking on disposal', async () => {
+    const { context, recorder } = await createRecorder(await createTempDir())
+    const tracker = trackSpecEntry(context.runId, '0-0')
+    try {
+      const id = await recorder.beginEntity({
+        scope: 'spec',
+        specPaths: ['shared.ts'],
+      })
+      noteSpecEntry(context.runId, '0-1', 'other-worker')
+      noteSpecEntry('other-run', '0-0', 'other-run')
+      expect(tracker.current).toBe(id)
+    } finally {
+      tracker.dispose()
+    }
+    noteSpecEntry(context.runId, '0-0', 'late-entry')
+    expect(tracker.current).toBeUndefined()
+  })
+
+  it('retires a shared recording only after both closure and its last outcome', async () => {
+    const { context, recorder } = await createRecorder(await createTempDir())
+    const tracker = trackSpecEntry(context.runId, '0-0')
+    const start = () =>
+      recorder.beginEntity({ scope: 'spec', specPaths: ['shared.ts'] })
+    const close = () =>
+      recorder.completeCurrent({ decision: 'recorded', result: 'unknown' })
+    try {
+      const first = await start()
+      tracker.finishEntity()
+      expect(tracker.current).toBe(first)
+      expect(await start()).toBe(first)
+      await close()
+      expect(tracker.current).toBe(first)
+      tracker.finishEntity()
+      expect(tracker.current).toBeNull()
+      const second = await start()
+      expect(second).not.toBe(first)
+      tracker.finishEntity()
+      expect(tracker.current).toBe(second)
+      await close()
+      expect(tracker.current).toBeNull()
+    } finally {
+      tracker.dispose()
+    }
   })
 
   it('tracks retries and aggregates spec-scope failures across tests', async () => {
@@ -484,11 +535,11 @@ describe('manifest runtime', () => {
       scope: 'spec' as const,
       specPaths: ['specs/shared.ts'],
     }
-    const firstId = await recorder.beginEntity(specInput)
-    recorder.setCurrentAttempt(3)
+    const firstId = await recorder.beginEntity({ ...specInput, attempt: 3 })
     await recorder.recordResult('passed')
     const sameId = await recorder.beginEntity({
       ...specInput,
+      attempt: 1,
       test: { title: 'second', file: 'specs/shared.ts' },
     })
     await recorder.recordResult('failed')
@@ -606,17 +657,16 @@ describe('manifest runtime', () => {
     const firstId = await recorder.beginEntity({
       scope: 'test',
       specPaths: [],
+      attempt: 0,
     })
     recorder.markCaptureStarted()
     recorder.markCaptureStarted()
-    recorder.setCurrentAttempt(0)
     await recorder.completeCurrent({
       decision: 'skipped',
       result: 'unknown',
     })
     await recorder.recordResult('passed')
     recorder.markCaptureStarted()
-    recorder.setCurrentAttempt(4)
     await expect(
       recorder.completeCurrent({ decision: 'failed', result: 'failed' }),
     ).resolves.toBeUndefined()

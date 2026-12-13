@@ -25,6 +25,7 @@ import {
 import { hashPrivateValue, normalizeManifestPath } from './manifest-paths.js'
 import type { MediaDimensions } from './media-metadata.js'
 import { extractPartNumber } from './paths.js'
+import { closeSpecEntry, noteSpecEntry } from './spec-association.js'
 
 export { aggregateManifestRun } from './manifest-aggregation.js'
 export type {
@@ -79,7 +80,7 @@ export interface CompleteDeferredManifestOptions
 
 interface ManifestEntryDraft {
   readonly id: string
-  attempt: number
+  readonly attempt: number
   readonly scope: ManifestRecordingScope
   readonly spec: string
   readonly test?: { name: string; fullName?: string }
@@ -97,7 +98,6 @@ export class ManifestWorkerRecorder {
   private readonly readDimensions:
     | ((filePath: string) => Promise<MediaDimensions | undefined>)
     | undefined
-  private readonly attempts = new Map<string, number>()
   private readonly completedEntries = new Map<string, ManifestEntryV1>()
   // Deferred tasks each entry still waits for.
   private readonly outstandingTasks = new Map<string, number>()
@@ -156,11 +156,15 @@ export class ManifestWorkerRecorder {
 
   async beginEntity(input: ManifestEntityInput): Promise<string> {
     if (input.scope === 'spec' && this.current) {
+      noteSpecEntry(this.context.runId, this.cid, this.current.id)
       return this.current.id
     }
 
     const draft = this.createDraft(input)
     this.current = draft
+    if (draft.scope === 'spec') {
+      noteSpecEntry(this.context.runId, this.cid, draft.id)
+    }
     const interruptionCheckpoint = await this.buildEntry(
       draft,
       {
@@ -215,10 +219,9 @@ export class ManifestWorkerRecorder {
       'unknown test'
     const fullName =
       input.test?.fullTitle?.trim() || input.test?.fullName?.trim()
-    const identityKey = `${input.scope}\0${spec}\0${fullName ?? testName}`
-    const inferredAttempt = (this.attempts.get(identityKey) ?? 0) + 1
-    this.attempts.set(identityKey, inferredAttempt)
-    const attempt = Math.max(1, input.attempt ?? inferredAttempt)
+    // The coordinator resolves retries before the interruption checkpoint.
+    // A shared recording keeps the attempt that opened it.
+    const attempt = Math.max(1, Math.floor(input.attempt ?? 1))
     const startedAt = new Date().toISOString()
     const test =
       input.scope === 'test'
@@ -244,12 +247,6 @@ export class ManifestWorkerRecorder {
       return
     }
     this.current.captureStartedAt ??= new Date().toISOString()
-  }
-
-  setCurrentAttempt(attempt: number): void {
-    if (this.current) {
-      this.current.attempt = Math.max(1, Math.floor(attempt))
-    }
   }
 
   async recordResult(result: ManifestResult): Promise<void> {
@@ -292,6 +289,9 @@ export class ManifestWorkerRecorder {
       return undefined
     }
     this.current = undefined
+    if (draft.scope === 'spec') {
+      closeSpecEntry(this.context.runId, this.cid, draft.id)
+    }
     if (draft.captureStartedAt) {
       draft.captureStoppedAt = new Date().toISOString()
     }

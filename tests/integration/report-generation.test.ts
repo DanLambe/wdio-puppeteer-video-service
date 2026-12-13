@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import type { RunnerStats, SuiteStats, TestStats } from '@wdio/reporter'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ManifestEntryV1, VideoManifestV1 } from '../../src/manifest.js'
 import {
@@ -9,6 +10,14 @@ import {
 } from '../../src/reporter/fragments.js'
 import { generateVideoReportForRun } from '../../src/reporter/report-generator.js'
 import type { ReporterFragmentV1 } from '../../src/reporter/types.js'
+import WdioPuppeteerVideoReporter from '../../src/reporter.js'
+import {
+  aggregateManifestRun,
+  assignManifestRunContext,
+  assignManifestWorkerContext,
+  createManifestRunContext,
+  ManifestWorkerRecorder,
+} from '../../src/service/manifest-runtime.js'
 
 const runId = 'report-integration'
 const timestamp = '2026-09-22T00:00:00.000Z'
@@ -94,6 +103,214 @@ afterEach(async () => {
 })
 
 describe('report generation from persisted artifacts', () => {
+  const startWorker = async (
+    specFileRetryAttempt: number,
+    specs = ['report.ts'],
+  ) => {
+    const context = await createManifestRunContext(outputDir)
+    const config = {}
+    const cid = '0-0'
+    assignManifestRunContext(config, context)
+    assignManifestWorkerContext(config, cid, { specFileRetryAttempt })
+    const reporter = new WdioPuppeteerVideoReporter({ outputDir })
+    const runner = {
+      cid,
+      config,
+      specs,
+      capabilities: { browserName: 'chrome' },
+      start: new Date(),
+    } as unknown as RunnerStats
+    reporter.onRunnerStart(runner)
+    const recorder = new ManifestWorkerRecorder({
+      context,
+      cid,
+      framework: 'mocha',
+    })
+    const finish = async (itemCount = 2) => {
+      reporter.onRunnerEnd(runner)
+      await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
+      await recorder.flush()
+      await aggregateManifestRun(context, 1)
+      const result = await generateVideoReportForRun({
+        outputDir,
+        runId: context.runId,
+      })
+      expect(result).toMatchObject({ itemCount, diagnosticCount: 0 })
+      return readCards()
+    }
+    return { runner, recorder, reporter, finish }
+  }
+
+  it('keeps a result arriving after session teardown on the recording that just ended', async () => {
+    const { runner, recorder, reporter, finish } = await startWorker(0)
+    for (const title of ['A', 'B']) {
+      recorder.configureSession({ sessionId: title, protocol: 'bidi+cdp' })
+      await recorder.beginEntity({ scope: 'spec', specPaths: runner.specs })
+      await recorder.completeCurrent({
+        decision: 'recorded',
+        result: 'unknown',
+        paths: [path.join(outputDir, `${title}.webm`)],
+      })
+      await recorder.recordResult('failed')
+      reporter.onTestFail({
+        title,
+        uid: title,
+        state: 'failed',
+        duration: 20,
+      } as TestStats)
+    }
+    const cards = await finish()
+    for (const title of ['A', 'B']) {
+      expect(
+        cards.find((card) => card.includes(`<h2>${title}</h2>`)),
+      ).toContain(`src="./${title}.webm"`)
+    }
+  })
+
+  it('keeps a shared recording when the reported path differs only in case', async () => {
+    const { reporter, recorder, runner, finish } = await startWorker(0, [
+      'Tests/Report.ts',
+    ])
+    await recorder.beginEntity({ scope: 'spec', specPaths: runner.specs })
+    reporter.currentSpec = 'tests/report.ts'
+    reporter.onTestPass({
+      title: 'checkout',
+      uid: 'checkout',
+      state: 'passed',
+      duration: 10,
+    } as TestStats)
+    await recorder.completeCurrent({
+      decision: 'recorded',
+      result: 'passed',
+      paths: [path.join(outputDir, 'A.webm')],
+    })
+    const [card] = await finish(1)
+    expect(card).toContain('data-spec="tests/report.ts"')
+    expect(card).toContain('src="./A.webm"')
+  })
+
+  it.each(['test', 'suite'])(
+    'shares a grouped recording with the file label from each %s',
+    async (source) => {
+      const specs = ['one.ts', 'two.ts']
+      const { reporter, recorder, finish } = await startWorker(0, specs)
+      reporter.currentSpec = 'one.ts'
+      for (const file of specs) {
+        reporter.currentSuites.push({
+          file: source === 'suite' ? file : 'one.ts',
+          type: 'suite',
+        } as SuiteStats)
+        await recorder.beginEntity({
+          scope: 'spec',
+          specPaths: specs,
+          test: { file },
+        })
+        reporter.onTestPass({
+          title: file,
+          uid: file,
+          ...(source === 'test' ? { file } : {}),
+          state: 'passed',
+          duration: 10,
+        } as TestStats)
+        await recorder.recordResult('passed')
+        reporter.currentSuites.pop()
+      }
+      await recorder.completeCurrent({
+        decision: 'recorded',
+        result: 'passed',
+        paths: [path.join(outputDir, 'A.webm')],
+      })
+      const cards = await finish()
+      for (const file of specs) {
+        expect(
+          cards.find((card) => card.includes(`data-spec="${file}"`)),
+        ).toContain('src="./A.webm"')
+      }
+    },
+  )
+
+  it.each([true, false])(
+    'excludes hook-only outcomes after reload even with no later recording (report first: %s)',
+    async (reportFirst) => {
+      const { reporter, recorder, runner, finish } = await startWorker(0)
+      await recorder.beginEntity({ scope: 'spec', specPaths: runner.specs })
+      await recorder.completeCurrent({
+        decision: 'recorded',
+        result: 'unknown',
+        paths: [path.join(outputDir, 'A.webm')],
+      })
+      const failure = {
+        title: 'reload',
+        uid: 'reload',
+        state: 'failed',
+        duration: 10,
+      } as TestStats
+      if (!reportFirst) {
+        await recorder.recordResult('failed')
+      }
+      reporter.onTestFail(failure)
+      reporter.onTestEnd(failure)
+      if (reportFirst) {
+        await recorder.recordResult('failed')
+      }
+      reporter.onTestSkip({
+        title: 'skip',
+        uid: 'skip',
+        state: 'skipped',
+        duration: 0,
+      } as TestStats)
+      reporter.onTestFail({
+        title: 'setup',
+        uid: 'setup',
+        state: 'failed',
+        duration: 1,
+      } as TestStats)
+      const cards = await finish(3)
+      expect(cards.filter((card) => card.includes('<source'))).toHaveLength(1)
+      expect(cards.find((card) => card.includes('<h2>reload</h2>'))).toContain(
+        'src="./A.webm"',
+      )
+    },
+  )
+
+  it('matches both failed executions when Mocha retries inside a retried spec worker', async () => {
+    const { runner, recorder, reporter, finish } = await startWorker(1)
+    const test = { title: 'checkout', fullTitle: 'suite checkout' }
+    for (const [retries, label] of ['A', 'B'].entries()) {
+      await recorder.beginEntity({
+        scope: 'test',
+        specPaths: runner.specs,
+        test,
+        attempt: 2,
+      })
+      await recorder.completeCurrent({
+        decision: 'recorded',
+        result: 'failed',
+        paths: [path.join(outputDir, `${label}.webm`)],
+      })
+      const stats = {
+        ...test,
+        uid: 'checkout',
+        retries,
+        state: 'failed',
+        duration: 20,
+        errors: [new Error(`failure ${label}`)],
+      } as unknown as TestStats
+      if (retries === 0) {
+        reporter.onTestRetry(stats)
+      } else {
+        reporter.onTestFail(stats)
+      }
+      reporter.onTestEnd(stats)
+    }
+    const cards = await finish()
+    for (const label of ['A', 'B']) {
+      expect(cards.find((card) => card.includes(`failure ${label}`))).toContain(
+        `src="./${label}.webm"`,
+      )
+    }
+  })
+
   it('shows ambiguous outcomes without video and keeps unassociated recordings visible', async () => {
     const value = fragment()
     value.outcomes = value.outcomes.slice(0, 1).map((outcome) => ({
@@ -294,6 +511,47 @@ describe('report generation from persisted artifacts', () => {
       expect(card).toContain(`src="./${own}.webm"`)
       expect(card).not.toContain(`src="./${other}.webm"`)
     }
+  })
+
+  it('retries a temporary read error without losing outcomes or eagerly loading shared media', async () => {
+    const value = fragment()
+    const outcome = value.outcomes[0]
+    if (!outcome) {
+      throw new Error('Expected the seeded outcome')
+    }
+    value.outcomes = Array.from({ length: 21 }, (_, index) => ({
+      ...outcome,
+      uid: String(index),
+      specEntryId: 'A',
+    }))
+    const source = await writeReporterFragment(outputDir, value)
+    const manifest = JSON.parse(
+      await fs.readFile(path.join(outputDir, 'manifest.json'), 'utf8'),
+    ) as VideoManifestV1
+    const { test: _test, ...capture } = entry('A')
+    const run = manifest.runs[0]
+    if (!run) {
+      throw new Error('Expected the seeded run')
+    }
+    run.entries = [{ ...capture, scope: 'spec' }]
+    const reportPath = path.join(outputDir, 'video-report.html')
+    await fs.writeFile(reportPath, 'previous report')
+    const denied = Object.assign(new Error('locked'), { code: 'EACCES' })
+    vi.spyOn(fs, 'readFile').mockRejectedValueOnce(denied)
+    await expect(
+      generateVideoReportForRun({ outputDir, runId, manifest }),
+    ).rejects.toBe(denied)
+    expect(await fs.readFile(reportPath, 'utf8')).toBe('previous report')
+    expect(JSON.parse(await fs.readFile(source, 'utf8'))).toEqual(value)
+    const result = await generateVideoReportForRun({
+      outputDir,
+      runId,
+      manifest,
+    })
+    expect(result).toMatchObject({ itemCount: 21, diagnosticCount: 0 })
+    const html = await fs.readFile(reportPath, 'utf8')
+    expect(html.match(/preload="none"/gu)).toHaveLength(21)
+    expect(html).toContain('videos: 1 (1 B)')
   })
 
   it('removes temporary report files after a real rename failure and preserves source fragments', async () => {
