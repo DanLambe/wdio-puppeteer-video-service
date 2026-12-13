@@ -104,59 +104,52 @@ export class ManifestMatcher {
     entries: readonly ManifestEntryV1[],
     fragments: readonly ReporterFragmentV1[] = [],
   ) {
-    // A retry can reuse a cid, so membership belongs to this fragment only.
-    for (const fragment of fragments) {
-      if (fragment.specs.length > 1) {
-        const paths = new Set(fragment.specs.map(foldSpecPath))
-        for (const outcome of fragment.outcomes) {
-          if (outcome.specEntryId) {
-            this.groupedSpecs.set(outcome, paths)
-          }
-        }
-      }
-    }
+    this.indexGroupedSpecs(fragments)
     for (const entry of entries) {
-      const key = groupKey(entry)
-      let group = this.groups.get(key)
-      if (!group) {
-        group = {
-          fullNames: new Map(),
-          fullNameSpellings: new Spellings(),
-          aliases: new AliasIndex(),
-          withoutFullerIdentity: new AliasIndex(),
-          specs: [],
-        }
-        this.groups.set(key, group)
-        const caseless = caselessGroupKey(entry)
-        this.groupSpellings.set(caseless, [
-          ...(this.groupSpellings.get(caseless) ?? []),
-          key,
-        ])
-      }
+      const group = this.getOrCreateGroup(entry)
       if (entry.scope === 'spec') {
         group.specs.push(entry)
         this.specEntries.set(entry.id, entry)
       } else if (entry.test) {
-        const fullName = entry.test.fullName
-        if (fullName) {
-          let queue = group.fullNames.get(fullName)
-          if (!queue) {
-            queue = { entries: [], next: 0 }
-            group.fullNames.set(fullName, queue)
-          }
-          queue.entries.push(entry)
-          group.fullNameSpellings.add(fullName)
-        }
-        // Cucumber scenarios are recorded with their title as both names, so
-        // their full name adds nothing a reporter's longer title can confirm.
-        if (!hasFullerIdentity(entry.test)) {
-          group.withoutFullerIdentity.add(entry.test.name, entry)
-        }
-        for (const name of identityNames(entry)) {
-          group.aliases.add(name, entry)
+        indexTest(group, entry, entry.test)
+      }
+    }
+  }
+
+  private indexGroupedSpecs(fragments: readonly ReporterFragmentV1[]): void {
+    // A retry can reuse a cid, so membership belongs to this fragment only.
+    for (const fragment of fragments) {
+      if (fragment.specs.length < 2) {
+        continue
+      }
+      const paths = new Set(fragment.specs.map(foldSpecPath))
+      for (const outcome of fragment.outcomes) {
+        if (outcome.specEntryId) {
+          this.groupedSpecs.set(outcome, paths)
         }
       }
     }
+  }
+
+  private getOrCreateGroup(entry: ManifestEntryV1): EntryGroup {
+    const key = groupKey(entry)
+    const existing = this.groups.get(key)
+    if (existing) {
+      return existing
+    }
+    const group: EntryGroup = {
+      fullNames: new Map(),
+      fullNameSpellings: new Spellings(),
+      aliases: new AliasIndex(),
+      withoutFullerIdentity: new AliasIndex(),
+      specs: [],
+    }
+    this.groups.set(key, group)
+    const caseless = caselessGroupKey(entry)
+    const spellings = this.groupSpellings.get(caseless) ?? []
+    spellings.push(key)
+    this.groupSpellings.set(caseless, spellings)
+    return group
   }
 
   /**
@@ -188,7 +181,7 @@ export class ManifestMatcher {
     id: string,
   ): ManifestMatch {
     const entry = this.specEntries.get(id)
-    if (!entry || entry.runId !== outcome.runId || entry.cid !== outcome.cid) {
+    if (entry?.runId !== outcome.runId || entry.cid !== outcome.cid) {
       return { kind: 'missing' }
     }
     const recorded = specPath(entry.spec)
@@ -225,7 +218,6 @@ export class ManifestMatcher {
         ? { kind: 'missing' }
         : this.matchSpecEntry(outcome, outcome.specEntryId)
     }
-    const key = groupKey(outcome)
     const group = this.findGroup(outcome)
     if (group === 'ambiguous') {
       return { kind: 'ambiguous' }
@@ -236,13 +228,15 @@ export class ManifestMatcher {
     const container = outcome.test.containerName
     // A scenario's parent id is stable across its steps and distinct for
     // same-titled scenarios and expanded outline rows.
-    const scenarioKey = JSON.stringify([
-      key,
-      outcome.test.parent ?? '',
-      container ?? '',
-      outcome.scenarioRetry ?? 0,
-    ])
-    const assigned = container ? this.scenarios.get(scenarioKey) : undefined
+    const scenarioKey = container
+      ? JSON.stringify([
+          groupKey(outcome),
+          outcome.test.parent ?? '',
+          container,
+          outcome.scenarioRetry ?? 0,
+        ])
+      : undefined
+    const assigned = scenarioKey ? this.scenarios.get(scenarioKey) : undefined
     if (assigned) {
       return { kind: 'matched', entry: assigned }
     }
@@ -255,20 +249,26 @@ export class ManifestMatcher {
         : this.findFullName(group, identity, pass)
     if (result.kind === 'matched') {
       this.claim(group, result.entry)
-      if (container) {
+      if (scenarioKey) {
         this.scenarios.set(scenarioKey, result.entry)
       }
-      return result
     }
-    const spec = group.specs[0]
-    if (pass === 'fallback' && result.kind === 'missing' && spec) {
-      if (group.specs.length > 1) {
-        return { kind: 'ambiguous' }
-      }
-      this.matchedEntries.add(spec.id)
-      return { kind: 'matched', entry: spec }
+    if (pass === 'fallback' && result.kind === 'missing') {
+      return this.matchLegacySpec(group)
     }
     return result
+  }
+
+  private matchLegacySpec(group: EntryGroup): ManifestMatch {
+    const [spec, other] = group.specs
+    if (!spec) {
+      return { kind: 'missing' }
+    }
+    if (other) {
+      return { kind: 'ambiguous' }
+    }
+    this.matchedEntries.add(spec.id)
+    return { kind: 'matched', entry: spec }
   }
 
   /**
@@ -357,6 +357,30 @@ export class ManifestMatcher {
     this.matchedEntries.add(entry.id)
     group.aliases.claim(entry)
     group.withoutFullerIdentity.claim(entry)
+  }
+}
+
+const indexTest = (
+  group: EntryGroup,
+  entry: ManifestEntryV1,
+  test: TestIdentity,
+): void => {
+  if (test.fullName) {
+    let queue = group.fullNames.get(test.fullName)
+    if (!queue) {
+      queue = { entries: [], next: 0 }
+      group.fullNames.set(test.fullName, queue)
+    }
+    queue.entries.push(entry)
+    group.fullNameSpellings.add(test.fullName)
+  }
+  // Cucumber scenarios use their title as both names. The longer title
+  // reported for a step cannot confirm that scenario's identity.
+  if (!hasFullerIdentity(test)) {
+    group.withoutFullerIdentity.add(test.name, entry)
+  }
+  for (const name of identityNames(entry)) {
+    group.aliases.add(name, entry)
   }
 }
 

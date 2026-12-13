@@ -132,12 +132,14 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
   }
 
   override onSuiteEnd(suite: SuiteStats): void {
-    if (suite.type === 'scenario') {
-      this._specEntry?.finishEntity()
-    }
+    this._finishScenario(suite)
   }
 
   override onSuiteRetry(suite: SuiteStats): void {
+    this._finishScenario(suite)
+  }
+
+  private _finishScenario(suite: SuiteStats): void {
     if (suite.type === 'scenario') {
       this._specEntry?.finishEntity()
     }

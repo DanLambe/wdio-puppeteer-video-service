@@ -12,7 +12,6 @@ import {
   GLOBAL_RECORDING_SLOT_INVALID_STALE_MS,
   GLOBAL_RECORDING_SLOT_POLL_MS,
   GLOBAL_RECORDING_SLOT_TIMEOUT_MS,
-  IN_PROCESS_RECORDING_SLOT_POLL_MS,
 } from './constants.js'
 import { resolveGlobalSlotRunDirectories } from './global-slot-directory.js'
 import { createLauncherRegistrationError } from './launcher-context.js'
@@ -26,7 +25,7 @@ import {
 
 export interface InProcessRecordingSlotState {
   activeSlots: number
-  waiters: Array<() => void>
+  waiters: Array<{ limit: number; wake(): void }>
 }
 
 export interface RecordingSlotSchedulerDependencies {
@@ -166,55 +165,69 @@ export class RecordingSlotScheduler {
       return false
     }
 
-    if (timeoutMs !== undefined) {
-      const deadline = this.clock.now() + Math.max(0, timeoutMs)
-      while (this.clock.now() <= deadline && !signal?.aborted) {
-        if (this.tryAcquireInProcess(maxConcurrentRecordings)) {
-          return true
-        }
-        await this.clock.delay(IN_PROCESS_RECORDING_SLOT_POLL_MS, signal)
-      }
-
-      return false
+    if (this.tryAcquireInProcess(maxConcurrentRecordings)) {
+      return true
     }
 
-    return this.waitForInProcessSlot(maxConcurrentRecordings, signal)
+    return this.waitForInProcessSlot(maxConcurrentRecordings, timeoutMs, signal)
   }
 
   /**
-   * Queues for the next freed slot. A cancelled waiter leaves the queue, and
-   * a wake-up that reaches it after the cancellation passes to the next one,
-   * so a freed slot is never lost.
+   * Timed and blocking waits share release notifications. A deadline only
+   * limits the wait. It never delays taking a slot that became available.
    */
   private waitForInProcessSlot(
-    maxConcurrentRecordings: number,
+    limit: number,
+    timeoutMs: number | undefined,
     signal: AbortSignal | undefined,
   ): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
-      const { waiters } = this.inProcessState
-      const onAbort = (): void => {
-        const index = waiters.indexOf(tryAcquire)
-        if (index !== -1) {
-          waiters.splice(index, 1)
-        }
-        resolve(false)
+    const { waiters } = this.inProcessState
+    const deadline =
+      timeoutMs === undefined ? undefined : this.clock.now() + timeoutMs
+    const { promise, resolve } = Promise.withResolvers<boolean>()
+    let timer: NodeJS.Timeout | undefined
+    const finish = (available: boolean): void => {
+      const index = waiters.indexOf(waiter)
+      if (index === -1) {
+        return
       }
-      const tryAcquire = (): void => {
-        if (signal?.aborted) {
-          this.wakeNextWaiter()
-          return
-        }
-        if (this.tryAcquireInProcess(maxConcurrentRecordings)) {
-          signal?.removeEventListener('abort', onAbort)
-          resolve(true)
-          return
-        }
-        waiters.push(tryAcquire)
+      waiters.splice(index, 1)
+      if (timer !== undefined) {
+        this.clock.clearTimeout(timer)
       }
+      signal?.removeEventListener('abort', cancel)
+      resolve(available && this.tryAcquireInProcess(limit))
+    }
+    const cancel = (): void => finish(false)
+    const wake = (): void => {
+      // A busy event loop can delay the timeout callback past the deadline.
+      if (deadline !== undefined && this.clock.now() >= deadline) {
+        cancel()
+        this.wakeNextWaiter()
+        return
+      }
+      finish(true)
+    }
 
-      signal?.addEventListener('abort', onAbort, { once: true })
-      tryAcquire()
-    })
+    const waiter = { limit, wake }
+    waiters.push(waiter)
+    signal?.addEventListener('abort', cancel, { once: true })
+    if (deadline !== undefined) {
+      const expire = (): void => {
+        const remaining = deadline - this.clock.now()
+        if (remaining <= 0) {
+          cancel()
+          return
+        }
+        // Larger delays overflow Node's timer and would expire after 1 ms.
+        timer = this.clock.setTimeout(
+          expire,
+          Math.min(remaining, 2_147_483_647),
+        )
+      }
+      expire()
+    }
+    return promise
   }
 
   async acquireGlobal(
@@ -371,9 +384,13 @@ export class RecordingSlotScheduler {
   }
 
   private wakeNextWaiter(): void {
-    const nextWaiter = this.inProcessState.waiters.shift()
-    if (nextWaiter) {
-      this.clock.queueMicrotask(nextWaiter)
+    const state = this.inProcessState
+    if (state.waiters.length > 0) {
+      // Select at dispatch time so cancellation or a competing acquisition
+      // between release and this microtask cannot consume the notification.
+      this.clock.queueMicrotask(() => {
+        state.waiters.find((waiter) => state.activeSlots < waiter.limit)?.wake()
+      })
     }
   }
 

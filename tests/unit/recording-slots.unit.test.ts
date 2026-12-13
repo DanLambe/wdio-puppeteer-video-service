@@ -2,7 +2,7 @@ import type { FileHandle } from 'node:fs/promises'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   type ClockBoundary,
   nodeFileSystem,
@@ -207,7 +207,7 @@ describe('recording slot scheduler', () => {
           postProcessStartTimeoutMs: 20,
         },
         noopLogger,
-        { clock, inProcessState: state },
+        { inProcessState: state },
       )
       await expect(blocked.acquire()).resolves.toBe(false)
       await scheduler.release()
@@ -246,25 +246,6 @@ describe('recording slot scheduler', () => {
     expect(second.ownsRecordingSlot).toBe(true)
     await second.release()
     expect(state.activeSlots).toBe(0)
-  })
-
-  it('bounds fast-fail waits through the injected clock', async () => {
-    const clock = createClock()
-    const state = createInProcessRecordingSlotState()
-    state.activeSlots = 1
-    const scheduler = new RecordingSlotScheduler(
-      {
-        maxConcurrentRecordings: 1,
-        recordingStartMode: 'fast-fail',
-        recordingStartTimeoutMs: 20,
-      },
-      noopLogger,
-      { clock, inProcessState: state },
-    )
-
-    await expect(scheduler.acquire()).resolves.toBe(false)
-    expect(clock.now()).toBeGreaterThan(20)
-    expect(scheduler.startTimeoutMs).toBe(20)
   })
 
   it('treats unlimited slots and repeated ownership as immediately available', async () => {
@@ -505,6 +486,140 @@ describe('recording slot scheduler', () => {
     await expect(scheduler.acquire()).rejects.toBeInstanceOf(AggregateError)
     expect(state.activeSlots).toBe(0)
     expect(scheduler.ownsRecordingSlot).toBe(false)
+  })
+})
+
+describe('timed in-process slot waits', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const setup = () => {
+    vi.useFakeTimers()
+    const state = createInProcessRecordingSlotState()
+    const create = (timeoutMs?: number, limit = 1) =>
+      new RecordingSlotScheduler(
+        {
+          maxConcurrentRecordings: limit,
+          ...(timeoutMs === undefined
+            ? {}
+            : {
+                recordingStartMode: 'fast-fail' as const,
+                recordingStartTimeoutMs: timeoutMs,
+              }),
+        },
+        noopLogger,
+        { inProcessState: state },
+      )
+    return { state, create }
+  }
+
+  it.each([20, 37])(
+    'takes a slot released just before a %i ms deadline',
+    async (timeoutMs) => {
+      const { state, create } = setup()
+      const holder = create()
+      const next = create(timeoutMs)
+      await holder.acquire()
+      const waiting = next.acquire()
+      await vi.advanceTimersByTimeAsync(timeoutMs - 1)
+      await holder.release()
+      await vi.advanceTimersByTimeAsync(30)
+      await expect(waiting).resolves.toBe(true)
+      expect(state.activeSlots).toBe(1)
+      expect(state.waiters).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+      await next.release()
+    },
+  )
+
+  it.each([1, 20, 25, 37, 2500])(
+    'expires at %i ms and never takes a later release',
+    async (timeoutMs) => {
+      const { state, create } = setup()
+      const holder = create()
+      const expired = create(timeoutMs)
+      await holder.acquire()
+      const waiting = expired.acquire()
+      await vi.advanceTimersByTimeAsync(timeoutMs - 1)
+      expect(state.waiters).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(state.waiters).toHaveLength(0)
+      await expect(waiting).resolves.toBe(false)
+      await holder.release()
+      expect(expired.ownsRecordingSlot).toBe(false)
+      expect(state.activeSlots).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+    },
+  )
+
+  it('passes a queued wake-up on if its deadline elapsed before the timer ran', async () => {
+    const { state, create } = setup()
+    const holder = create()
+    await holder.acquire()
+    const expired = create(20)
+    const next = create()
+    const waiting = expired.acquire()
+    const following = next.acquire()
+    holder.releaseInProcess()
+    vi.setSystemTime(Date.now() + 21)
+    await expect(waiting).resolves.toBe(false)
+    await expect(following).resolves.toBe(true)
+    expect(state.activeSlots).toBe(1)
+    expect(vi.getTimerCount()).toBe(0)
+    await next.release()
+  })
+
+  it('does not let a longer-than-native timeout overflow into a 1 ms wait', async () => {
+    const { create } = setup()
+    const holder = create()
+    const next = create(2_147_483_650)
+    await holder.acquire()
+    const waiting = next.acquire()
+    await vi.advanceTimersByTimeAsync(2_147_483_648)
+    await holder.release()
+    await expect(waiting).resolves.toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+    await next.release()
+  })
+
+  it('removes a timed waiter cancelled between release and dispatch', async () => {
+    const { create, state } = setup()
+    const holder = create()
+    const cancelled = create(20)
+    const next = create(30)
+    const controller = new AbortController()
+    await holder.acquire()
+    const waiting = cancelled.acquire({ signal: controller.signal })
+    const following = next.acquire()
+    holder.releaseInProcess()
+    controller.abort()
+    await expect(waiting).resolves.toBe(false)
+    await expect(following).resolves.toBe(true)
+    expect(cancelled.ownsRecordingSlot).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(state.waiters).toHaveLength(0)
+    await next.release()
+  })
+
+  it('wakes the first eligible waiter when schedulers have different limits', async () => {
+    const { create } = setup()
+    const one = create()
+    const two = create(undefined, 2)
+    await one.acquire()
+    await two.acquire()
+    const strict = create()
+    const flexible = create(20, 2)
+    const first = strict.acquire()
+    const second = flexible.acquire()
+    await two.release()
+    await vi.advanceTimersByTimeAsync(25)
+    await expect(second).resolves.toBe(true)
+    await flexible.release()
+    expect(strict.ownsRecordingSlot).toBe(false)
+    await one.release()
+    await expect(first).resolves.toBe(true)
+    await strict.release()
   })
 })
 
