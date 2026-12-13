@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.0.0-rc.2
+
+### Major Changes
+
+- 24fcf6c: 2.x requires Node.js `^24.22.1 || >=26.12.1` to match WebdriverIO 10.2 on the supported Node lines. Use the latest Node.js 26.x or 24.x before upgrading. The WebdriverIO peer minimum remains 10.1.0.
+
+### Patch Changes
+
+- 24fcf6c: Every file name now reaches FFmpeg as an absolute path. 2.0.0-rc.1 did this only for the capture encoder. A recording promoted from deferred to live encoding, and MP4 transcodes, merges and their checks, still passed a relative `outputDir` as given. FFmpeg reads a name that starts with `-` as an option and one that contains a colon, such as `ci:1/videos`, as a protocol, so those steps failed for such a directory.
+- 24fcf6c: With `processing.timing: 'after-worker'`, an incomplete recording now leaves the same files as with `'after-test'`. When one segment of an MP4 recording was incomplete, `after-test` transcoded the recording's complete segments while `after-worker` left them as WebM. They are now transcoded when the worker ends; the incomplete segment stays as it was, and nothing is merged. The same applies to a recording that a session reload or the worker's end stops before its test's result: with `after-worker` and merging on, its segments were never transcoded, and now they are.
+- 24fcf6c: A deferred encode that stops waiting for a post-processing slot now stops the wait itself. Before, when the encode gave up after its 30-second slot wait, or was cancelled at shutdown, the wait for the slot kept going: a slot shared across workers (`concurrency.maxPostProcessesGlobal`, which the `ci` profile sets to 1) was still polled every 100 ms for up to 120 seconds. That kept a finished worker running, and once the slot freed it was taken and released unused. A cancelled wait now ends at once and takes nothing, and a freed slot goes to the next waiter.
+- 24fcf6c: Two clean-ups of files a run leaves behind:
+
+  - **Reporter fragments are removed once the report is written.** The reporter's per-worker files in `outputDir/.wdio-video-report/<run>` were never deleted, so they piled up locally run after run and were uploaded with the videos from CI. They now go once `video-report.html` is written, and stay if the report could not be written.
+  - **A discarded recording's earlier segments are deleted even when briefly locked.** When a recording with several segments was discarded, its earlier segments were each deleted with a single attempt, so on Windows a segment that a virus scanner or indexer still held open could stay behind in `outputDir`. They are now retried, as the last segment already was, and a file that stays locked is named in a warning.
+
+- 24fcf6c: Fast-fail waits for recording and post-processing slots within a worker now wake when a slot is released. Previously, a 25 ms polling interval could cause a recording to be skipped even when capacity became available before the configured timeout.
+- 24fcf6c: An `ffmpeg-static` installed by your project is now found under package managers that do not hoist it. With npm it was found from this package's own directory, but pnpm with an isolated or global store, and Yarn Plug'n'Play, resolve a package only from a project that declares it, so FFmpeg was reported missing unless `processing.ffmpeg.path` was set. When this package cannot resolve `ffmpeg-static` itself, it now resolves it from the working directory's project.
+- 24fcf6c: Long test titles no longer break recording on Linux and macOS. A file name there can be at most 255 bytes, and the service fitted only the segment's own name to it, not the longer names it derives from a segment. A title of about 180 characters or more could make the temporary file of an MP4 transcode or a merge too long to create, and on a retry the deferred-encoding spool too, so that segment failed. The part of a name that comes from the test is now at most 179 characters on every platform, so every derived name fits. Names on Windows, whose default `maxLength` is 180, are unchanged.
+- 24fcf6c: In a WebDriver BiDi session, a tab that has closed no longer counts as open. Before, a test that switched to a tab it had already closed, for example to check that the switch fails, ended the recorded tab's segment, spent up to 2 seconds looking for the closed tab, and then started a new segment of the same tab. That switch now leaves the recording alone, as a switch to any other unknown window does.
+- 24fcf6c: Each test's manifest entry now describes that test's own recording when hooks overlap or a recording ends early.
+
+  - **A completion hook that times out.** When a framework timed out `afterTest` or `afterScenario` while a recording was still being encoded and started the next test, the next test's entry took the earlier test's result and video. The earlier test's entry stayed marked as interrupted with no video. Every manifest step now runs in recording order, so each entry keeps its own result and video.
+  - **A session that reloads mid-test, or a worker that ends mid-test.** `browser.reloadSession()` or the worker ending kept the recording's video on disk, but its entry stayed marked as interrupted with no video, so the HTML report showed no video. The entry now lists the kept video, and a result that arrives after a reload is added to it.
+
+- 24fcf6c: The HTML report of a suite that also runs Firefox, Safari or multiremote workers no longer lists a diagnostic for every one of their tests. The service skips those workers before they start, so they have no manifest entries, and the report used to flag each of their outcomes as `unmatched-test-outcome`. The reporter now notes why such a worker is not recorded, and the report shows its tests with `capture: skipped` and that reason. A Chromium test with no capture is still flagged.
+- 24fcf6c: `browser.reloadSession()` in the middle of a test no longer adds a short extra segment to that test's recording. WebdriverIO sets the new session up with commands of its own before the service hears of the reload, and those commands moved recording to the new session's tab, which was filmed for a moment as the test's next part. Commands sent after the old session is deleted and before the reload completes no longer move recording.
+- 24fcf6c: A mid-test `browser.reloadSession()` now keeps what a spec-scoped recording captured, and no longer resets retry counting.
+
+  - **`recording.scope: 'spec'`.** With `retain: 'failures'`, a reload decided the spec's recording as if the spec had passed, before the test in progress had a result, so the video was deleted even when that test then failed. The recording up to the reload is now kept and listed, as for a test-scoped one. The spec's later tests start a new recording that is kept or discarded by their own results.
+  - **Cucumber retries.** Cucumber reports no attempt number, so the service counts each scenario's runs, and a reload reset that count. A scenario that reloaded and then failed was retried as if it were its first attempt: `recording.attempts: 'retries'` skipped recording it, and `retain: 'retries'` discarded it. The count now survives a reload.
+
+- 24fcf6c: The HTML report is easier to use on larger suites:
+
+  - A search box filters the tests by name, spec, browser or error message, alongside the existing filters.
+  - The summary shows how many videos the report holds and their total size, and links `manifest.json` when it sits beside the report.
+  - In a report with more than 20 videos, each loads only when played (`preload="none"`), so opening a large report from disk or a downloaded CI artifact no longer reads every video's metadata at once.
+
+- 24fcf6c: Keep HTML report videos associated with the correct tests across grouped spec files, session reloads and nested retries. Resolve concurrent Cucumber steps through their owning scenarios. Preserve report inputs when a worker fragment cannot be read, and defer metadata loading for more than 20 video players even when they share a recording.
+
 ## 2.0.0-rc.1
 
 ### Patch Changes
