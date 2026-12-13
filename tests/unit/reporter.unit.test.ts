@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
-import type { RunnerStats, SuiteStats, TestStats } from '@wdio/reporter'
+import type { RunnerStats, SuiteStats, Test, TestStats } from '@wdio/reporter'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import WdioPuppeteerVideoLauncher from '../../src/launcher.js'
 import type {
@@ -499,7 +499,7 @@ describe('WdioPuppeteerVideoReporter', () => {
           title: uid,
           state: 'passed',
           duration: 1,
-        }) as TestStats
+        }) as TestStats & Pick<Test, 'parentUid'>
       reporter.onTestPass(step('before'))
       await recorder.completeCurrent({
         decision: 'recorded',

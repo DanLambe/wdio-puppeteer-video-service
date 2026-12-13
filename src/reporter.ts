@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import WDIOReporter, {
   type RunnerStats,
   type SuiteStats,
+  type Test,
   type TestStats,
 } from '@wdio/reporter'
 import {
@@ -29,6 +30,9 @@ import {
   MULTIREMOTE_UNSUPPORTED_REASON,
 } from './service/protocol.js'
 import { trackSpecEntry } from './service/spec-association.js'
+
+// WDIO 10.1 keeps these fields on the event. 10.2 also exposes them on stats.
+type ReporterTestStats = TestStats & Pick<Test, 'file' | 'parentUid'>
 
 interface PendingReporterFragment {
   schemaVersion: typeof REPORTER_FRAGMENT_SCHEMA_VERSION
@@ -230,7 +234,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
   }
 
   private _resolveSpec(
-    test: TestStats,
+    test: ReporterTestStats,
     scenario: SuiteStats | undefined,
     specs: readonly string[],
   ): string {
@@ -246,7 +250,9 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     return normalizeReporterSpec(this.currentSpec ?? specs[0] ?? 'unknown-spec')
   }
 
-  private _resolveScenarioSuite(test: TestStats): SuiteStats | undefined {
+  private _resolveScenarioSuite(
+    test: ReporterTestStats,
+  ): SuiteStats | undefined {
     if (test.parentUid !== undefined) {
       const parent = test.parentUid && this.suites[test.parentUid]
       return parent && parent.type === 'scenario' ? parent : undefined
