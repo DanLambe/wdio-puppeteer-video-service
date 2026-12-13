@@ -15,6 +15,10 @@ import {
   type RecordingControllerOptions,
 } from '../../src/service/recording-controller.js'
 import { RecordingMediaCoordinator } from '../../src/service/recording-media-coordinator.js'
+import {
+  createInProcessRecordingSlotState,
+  RecordingSlotScheduler,
+} from '../../src/service/recording-slots.js'
 import type { ScreencastRecorder } from '../../src/service/screencast-recorder.js'
 import {
   type RecordingAllurePort,
@@ -73,6 +77,7 @@ const createHarness = (
     session: CaptureSession,
     log: ServiceLogger,
   ) => RecordingControllerOptions['captureEngine'],
+  scheduler?: RecordingSlotScheduler,
 ): ControllerHarness => {
   const resolved = resolveServiceConfiguration(serviceOptions, 'linux')
   const session = new CaptureSession()
@@ -151,7 +156,7 @@ const createHarness = (
     maxSlugLength: resolved.maxSlugLength,
     media,
     options: resolved.options,
-    recordingSlotScheduler,
+    recordingSlotScheduler: scheduler ?? recordingSlotScheduler,
   })
 
   return {
@@ -269,6 +274,8 @@ const createEntityCoordinator = (
     actions: {
       finalizeMedia: (passed, keep) =>
         harness.controller.finalizeMedia(passed, keep),
+      finalizeMediaWithoutOutcome: () =>
+        harness.controller.finalizeWithoutOutcome(),
       getAvailability: () => ({ available: true }),
       getRecordedPaths: () => harness.session.filePaths,
       isRecordingActive: () => harness.session.isRecordingActive,
@@ -291,7 +298,6 @@ const createEntityCoordinator = (
       completeCurrent: manifest.completeCurrent,
       recordResult: async () => {},
       recordSkippedEntity: async () => 'entry',
-      setCurrentAttempt: () => {},
     },
   })
   return coordinator
@@ -358,6 +364,58 @@ describe('RecordingController', () => {
       'startCapture',
       'release',
     ])
+  })
+
+  it('starts capture when a contended slot is released within a short timeout', async () => {
+    vi.useFakeTimers()
+    const state = createInProcessRecordingSlotState()
+    const create = () =>
+      new RecordingSlotScheduler(
+        {
+          maxConcurrentRecordings: 1,
+          recordingStartMode: 'fast-fail',
+          recordingStartTimeoutMs: 20,
+        },
+        () => {},
+        { inProcessState: state },
+      )
+    const holder = create()
+    const harness = createHarness(
+      {
+        concurrency: {
+          maxRecordingsPerProcess: 1,
+          startMode: 'fast-fail',
+          startTimeoutMs: 20,
+        },
+      },
+      undefined,
+      create(),
+    )
+    harness.session.setBrowser({} as Browser)
+    harness.startCapture.mockImplementation(async () => {
+      harness.session.attachCapture({
+        recorder: {} as ScreencastRecorder,
+        segment: createActiveSegment('contended.webm'),
+        windowHandle: 'window-1',
+      })
+      return { started: true }
+    })
+    try {
+      await holder.acquire()
+      const starting = harness.controller.startForMetadata(METADATA, 1)
+      await vi.advanceTimersByTimeAsync(10)
+      expect(harness.startCapture).not.toHaveBeenCalled()
+      expect(state.waiters).toHaveLength(1)
+      await holder.release()
+      await vi.advanceTimersByTimeAsync(20)
+      await expect(starting).resolves.toBe(true)
+      expect(harness.startCapture).toHaveBeenCalledOnce()
+      expect(state.activeSlots).toBe(1)
+      await harness.controller.reset()
+      expect(state.activeSlots).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('skips capture when slot acquisition fails', async () => {

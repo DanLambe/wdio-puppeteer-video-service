@@ -12,7 +12,6 @@ import {
   GLOBAL_RECORDING_SLOT_INVALID_STALE_MS,
   GLOBAL_RECORDING_SLOT_POLL_MS,
   GLOBAL_RECORDING_SLOT_TIMEOUT_MS,
-  IN_PROCESS_RECORDING_SLOT_POLL_MS,
 } from './constants.js'
 import { resolveGlobalSlotRunDirectories } from './global-slot-directory.js'
 import { createLauncherRegistrationError } from './launcher-context.js'
@@ -26,7 +25,7 @@ import {
 
 export interface InProcessRecordingSlotState {
   activeSlots: number
-  waiters: Array<() => void>
+  waiters: Array<{ limit: number; wake(): void }>
 }
 
 export interface RecordingSlotSchedulerDependencies {
@@ -45,6 +44,11 @@ export interface RecordingSlotSchedulerOptions {
   recordingStartTimeoutMs?: number
   resourceLabel?: 'recording' | 'post-processing'
   runId?: string
+}
+
+/** Ends a slot wait early: an aborted wait acquires nothing. */
+export interface SlotWaitOptions {
+  readonly signal?: AbortSignal
 }
 
 export const createInProcessRecordingSlotState =
@@ -113,23 +117,30 @@ export class RecordingSlotScheduler {
     return this.options.recordingStartTimeoutMs
   }
 
-  async acquire(): Promise<boolean> {
+  async acquire(options: SlotWaitOptions = {}): Promise<boolean> {
     if (
       this.ownsInProcessSlot &&
       ((this.options.maxGlobalRecordings ?? 0) <= 0 || this.ownsGlobalSlot)
     ) {
       return true
     }
+    const { signal } = options
+    if (signal?.aborted) {
+      return false
+    }
 
     const inProcessSlotAcquired = await this.acquireInProcess(
       this.startTimeoutMs,
+      signal,
     )
     if (!inProcessSlotAcquired) {
       return false
     }
 
     try {
-      const globalSlotAcquired = await this.acquireGlobal(this.startTimeoutMs)
+      const globalSlotAcquired =
+        !signal?.aborted &&
+        (await this.acquireGlobal(this.startTimeoutMs, signal))
       if (globalSlotAcquired) {
         return true
       }
@@ -142,41 +153,87 @@ export class RecordingSlotScheduler {
     }
   }
 
-  async acquireInProcess(timeoutMs: number | undefined): Promise<boolean> {
+  async acquireInProcess(
+    timeoutMs: number | undefined,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     const maxConcurrentRecordings = this.options.maxConcurrentRecordings ?? 0
     if (maxConcurrentRecordings <= 0 || this.ownsInProcessSlot) {
       return true
     }
-
-    if (timeoutMs !== undefined) {
-      const deadline = this.clock.now() + Math.max(0, timeoutMs)
-      while (this.clock.now() <= deadline) {
-        if (this.tryAcquireInProcess(maxConcurrentRecordings)) {
-          return true
-        }
-        await this.clock.delay(IN_PROCESS_RECORDING_SLOT_POLL_MS)
-      }
-
+    if (signal?.aborted) {
       return false
     }
 
-    await new Promise<void>((resolve) => {
-      const tryAcquire = (): void => {
-        if (this.tryAcquireInProcess(maxConcurrentRecordings)) {
-          resolve()
-          return
-        }
+    if (this.tryAcquireInProcess(maxConcurrentRecordings)) {
+      return true
+    }
 
-        this.inProcessState.waiters.push(tryAcquire)
-      }
-
-      tryAcquire()
-    })
-
-    return true
+    return this.waitForInProcessSlot(maxConcurrentRecordings, timeoutMs, signal)
   }
 
-  async acquireGlobal(timeoutMs: number | undefined): Promise<boolean> {
+  /**
+   * Timed and blocking waits share release notifications. A deadline only
+   * limits the wait. It never delays taking a slot that became available.
+   */
+  private waitForInProcessSlot(
+    limit: number,
+    timeoutMs: number | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<boolean> {
+    const { waiters } = this.inProcessState
+    const deadline =
+      timeoutMs === undefined ? undefined : this.clock.now() + timeoutMs
+    const { promise, resolve } = Promise.withResolvers<boolean>()
+    let timer: NodeJS.Timeout | undefined
+    const finish = (available: boolean): void => {
+      const index = waiters.indexOf(waiter)
+      if (index === -1) {
+        return
+      }
+      waiters.splice(index, 1)
+      if (timer !== undefined) {
+        this.clock.clearTimeout(timer)
+      }
+      signal?.removeEventListener('abort', cancel)
+      resolve(available && this.tryAcquireInProcess(limit))
+    }
+    const cancel = (): void => finish(false)
+    const wake = (): void => {
+      // A busy event loop can delay the timeout callback past the deadline.
+      if (deadline !== undefined && this.clock.now() >= deadline) {
+        cancel()
+        this.wakeNextWaiter()
+        return
+      }
+      finish(true)
+    }
+
+    const waiter = { limit, wake }
+    waiters.push(waiter)
+    signal?.addEventListener('abort', cancel, { once: true })
+    if (deadline !== undefined) {
+      const expire = (): void => {
+        const remaining = deadline - this.clock.now()
+        if (remaining <= 0) {
+          cancel()
+          return
+        }
+        // Larger delays overflow Node's timer and would expire after 1 ms.
+        timer = this.clock.setTimeout(
+          expire,
+          Math.min(remaining, 2_147_483_647),
+        )
+      }
+      expire()
+    }
+    return promise
+  }
+
+  async acquireGlobal(
+    timeoutMs: number | undefined,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     const maxGlobalRecordings = this.options.maxGlobalRecordings ?? 0
     if (maxGlobalRecordings <= 0 || this.ownsGlobalSlot) {
       return true
@@ -190,6 +247,10 @@ export class RecordingSlotScheduler {
         error,
       )
     })
+    // A wait cancelled while the directory was made takes no slot.
+    if (signal?.aborted) {
+      return false
+    }
 
     const timeout = timeoutMs ?? GLOBAL_RECORDING_SLOT_TIMEOUT_MS
     const deadline = this.clock.now() + Math.max(0, timeout)
@@ -204,14 +265,19 @@ export class RecordingSlotScheduler {
         break
       }
 
+      // An aborted wait wakes at once, and polls no more.
       await this.clock.delay(
         Math.min(
           GLOBAL_RECORDING_SLOT_POLL_MS,
           Math.max(0, deadline - this.clock.now()),
         ),
+        signal,
       )
-    } while (this.clock.now() <= deadline)
+    } while (this.clock.now() <= deadline && !signal?.aborted)
 
+    if (signal?.aborted) {
+      return false
+    }
     if (attempt.failures.length > 0) {
       throw new AggregateError(
         attempt.failures,
@@ -314,9 +380,17 @@ export class RecordingSlotScheduler {
       `[WdioPuppeteerVideoService] Released in-process ${this.resourceLabel} slot (${this.inProcessState.activeSlots}/${this.options.maxConcurrentRecordings ?? 0}).`,
     )
 
-    const nextWaiter = this.inProcessState.waiters.shift()
-    if (nextWaiter) {
-      this.clock.queueMicrotask(nextWaiter)
+    this.wakeNextWaiter()
+  }
+
+  private wakeNextWaiter(): void {
+    const state = this.inProcessState
+    if (state.waiters.length > 0) {
+      // Select at dispatch time so cancellation or a competing acquisition
+      // between release and this microtask cannot consume the notification.
+      this.clock.queueMicrotask(() => {
+        state.waiters.find((waiter) => state.activeSlots < waiter.limit)?.wake()
+      })
     }
   }
 
@@ -420,8 +494,8 @@ export class PostProcessSlotScheduler {
     return this.scheduler.ownedGlobalRecordingSlotPath
   }
 
-  acquire(): Promise<boolean> {
-    return this.scheduler.acquire()
+  acquire(options?: SlotWaitOptions): Promise<boolean> {
+    return this.scheduler.acquire(options)
   }
 
   release(): Promise<void> {

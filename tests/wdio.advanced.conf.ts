@@ -31,6 +31,8 @@ type AdvancedMode =
   | 'ffmpeg-failure'
   | 'failure-burst'
   | 'tail-frame'
+  | 'session-reload'
+  | 'session-reload-spec'
 
 const toMode = (value: string | undefined): AdvancedMode => {
   const normalized = (value ?? '').trim().toLowerCase()
@@ -76,6 +78,12 @@ const toMode = (value: string | undefined): AdvancedMode => {
   if (normalized === 'tail-frame') {
     return 'tail-frame'
   }
+  if (normalized === 'session-reload') {
+    return 'session-reload'
+  }
+  if (normalized === 'session-reload-spec') {
+    return 'session-reload-spec'
+  }
   return 'retry'
 }
 
@@ -118,6 +126,7 @@ const modeSpecs: Record<AdvancedMode, string[]> = {
   ],
   'spec-level': [
     path.resolve('tests/advanced/specs/spec-level-recording.spec.ts'),
+    path.resolve('tests/advanced/specs/spec-level-grouped.spec.ts'),
   ],
   'no-segment': [
     path.resolve('tests/advanced/specs/no-window-segment.spec.ts'),
@@ -150,6 +159,12 @@ const modeSpecs: Record<AdvancedMode, string[]> = {
     path.resolve('tests/advanced/specs/failure-burst-c.spec.ts'),
   ],
   'tail-frame': [path.resolve('tests/advanced/specs/tail-frame.spec.ts')],
+  'session-reload': [
+    path.resolve('tests/advanced/specs/session-reload.spec.ts'),
+  ],
+  'session-reload-spec': [
+    path.resolve('tests/advanced/specs/session-reload.spec.ts'),
+  ],
 }
 
 const modeExpectedTitles: Record<AdvancedMode, string[]> = {
@@ -188,6 +203,12 @@ const modeExpectedTitles: Record<AdvancedMode, string[]> = {
     'should film the last paint before a kept test ends',
     'should film the last paint before recording moves to another tab',
   ],
+  'session-reload': [
+    'should keep the video recorded before a mid-test session reload',
+    'should record the next test on the reloaded session',
+  ],
+  // Spec-scoped videos are named after the spec, not a test.
+  'session-reload-spec': [],
 }
 
 const fileStyleTitleToken =
@@ -259,6 +280,8 @@ const VP9_MODES: ReadonlySet<AdvancedMode> = new Set<AdvancedMode>([
   'failure-burst',
   'ffmpeg-failure',
   'retry',
+  'session-reload',
+  'session-reload-spec',
   'tail-frame',
 ])
 
@@ -342,6 +365,14 @@ const serviceOptionsByMode: Record<AdvancedMode, ServiceOptions> = {
   }),
   // The runner decodes each part's last frames; the encoder's WebM will do.
   'tail-frame': createServiceOptions({
+    processing: { format: 'webm', transcode: { enabled: false } },
+  }),
+  'session-reload': createServiceOptions({
+    recording: { retain: 'failures' },
+    processing: { format: 'webm', transcode: { enabled: false } },
+  }),
+  'session-reload-spec': createServiceOptions({
+    recording: { scope: 'spec', retain: 'failures' },
     processing: { format: 'webm', transcode: { enabled: false } },
   }),
 }
@@ -570,6 +601,9 @@ const modeAssertions: Record<
   'failure-burst': assertFailureBurstMode,
   // The runner checks the parts' colors from the manifest.
   'tail-frame': () => {},
+  // The runner checks the entries against the files.
+  'session-reload': () => {},
+  'session-reload-spec': () => {},
 }
 
 const assertAdvancedModeExpectations = async (
@@ -589,7 +623,7 @@ export const config: WebdriverIO.Config = {
   runner: 'local',
   baseUrl: requireFixtureBaseUrl(),
   tsConfigPath: './tsconfig.spec.json',
-  specs: modeSpecs[mode],
+  specs: mode === 'spec-level' ? [modeSpecs[mode]] : modeSpecs[mode],
   maxInstances: modeInstances[mode] ?? 1,
   capabilities: [
     {

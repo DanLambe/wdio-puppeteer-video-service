@@ -100,6 +100,30 @@ const runParallel = async (
     assert.equal(entry.capture.reason, PARALLEL_MODE_UNSUPPORTED_REASON)
     assert.equal(entry.capture.segments.length, 0)
   }
+  const html = await readFile(
+    path.join(resultsDir, 'video-report.html'),
+    'utf8',
+  )
+  assert.doesNotMatch(
+    html,
+    /unmatched-|ambiguous-test-outcome|no manifest match/u,
+  )
+  const cards: string[] = html.match(/<article\b[\s\S]*?<\/article>/gu) ?? []
+  assert.equal(cards.length, framework === 'cucumber' ? 4 : 2)
+  if (framework === 'cucumber') {
+    for (const [index, color] of ['red', 'blue'].entries()) {
+      const steps = cards.filter((card) =>
+        card.includes(`<p>${testTitles.cucumber[index]} ·`),
+      )
+      assert.equal(steps.length, 2)
+      for (const step of steps) {
+        assert.ok(
+          step.includes(`${color} `),
+          `Expected the ${color} scenario's own step`,
+        )
+      }
+    }
+  }
   console.log(
     `[e2e:parallel] Completed ${label} run: ${entries.map((entry) => entry.test?.name ?? entry.scope).join('; ')}`,
   )

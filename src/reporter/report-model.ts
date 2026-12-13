@@ -58,6 +58,8 @@ export interface ReportModel {
   readonly generatedAt: string
   readonly items: ReportItem[]
   readonly diagnostics: ReporterDiagnostic[]
+  /** The manifest beside the report, linked from it. */
+  readonly manifestFileName?: string
 }
 
 export const createReportModel = async (options: {
@@ -77,13 +79,31 @@ export const createReportModel = async (options: {
     ),
   )
   const entries = options.run?.entries ?? []
-  const matcher = new ManifestMatcher(entries)
-  const outcomes = options.fragments.flatMap((fragment) => fragment.outcomes)
+  const matcher = new ManifestMatcher(entries, options.fragments)
+  // A spec retry reuses its cid. A nested framework retry may also reuse an
+  // attempt number, so consume duplicate captures in worker execution order,
+  // independent of fragment filenames (which contain process IDs).
+  const outcomes = options.fragments
+    .toSorted((left, right) => left.startedAt.localeCompare(right.startedAt))
+    .flatMap((fragment) => fragment.outcomes)
+  // A worker the service never records has no manifest entries by design.
+  const notRecorded = new Map<ReporterTestOutcome, string>()
+  for (const fragment of options.fragments) {
+    if (fragment.notRecordedReason !== undefined) {
+      for (const outcome of fragment.outcomes) {
+        notRecorded.set(outcome, fragment.notRecordedReason)
+      }
+    }
+  }
   const items = matcher.matchAll(outcomes).map(({ outcome, match }) =>
     createOutcomeReportItem({
       diagnostics,
       hasManifest: options.run !== undefined,
       match,
+      notRecordedReason:
+        outcome.specEntryId === null
+          ? 'No spec recording was active for this outcome'
+          : notRecorded.get(outcome),
       outcome,
     }),
   )
@@ -107,10 +127,18 @@ const createOutcomeReportItem = (options: {
   readonly diagnostics: ReporterDiagnostic[]
   readonly hasManifest: boolean
   readonly match: ManifestMatch
+  readonly notRecordedReason: string | undefined
   readonly outcome: ReporterTestOutcome
 }): ReportItem => {
   const entry =
     options.match.kind === 'matched' ? options.match.entry : undefined
+  if (!entry && options.notRecordedReason !== undefined) {
+    return {
+      ...createReportItem(options.outcome, undefined),
+      captureDecision: 'skipped',
+      captureReason: options.notRecordedReason,
+    }
+  }
   if (!entry && options.hasManifest) {
     const ambiguous = options.match.kind === 'ambiguous'
     options.diagnostics.push({

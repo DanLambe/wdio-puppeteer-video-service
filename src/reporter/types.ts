@@ -27,6 +27,9 @@ export interface ReporterErrorDetails {
 
 export interface ReporterTestOutcome {
   uid: string
+  /** null means no active recording. An absent ID permits legacy matching. */
+  specEntryId?: string | null
+  scenarioRetry?: number
   runId: string
   cid: string
   spec: string
@@ -55,6 +58,11 @@ export interface ReporterFragmentV1 {
   startedAt: string
   completedAt: string
   outcomes: ReporterTestOutcome[]
+  /**
+   * Why the service never records this worker's browser, such as Firefox or
+   * a multiremote session. Its outcomes have no manifest entries by design.
+   */
+  notRecordedReason?: string
 }
 
 export interface ReporterDiagnostic {

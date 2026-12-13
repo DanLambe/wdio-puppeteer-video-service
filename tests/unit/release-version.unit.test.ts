@@ -145,7 +145,7 @@ describe('release version consistency', () => {
     await expect(fs.access(lockPath)).rejects.toThrow('ENOENT')
   })
 
-  it('runs the Node 24 CLI without installed dependencies and rejects unknown flags', async () => {
+  it('runs the Node CLI without installed dependencies and rejects unknown flags', async () => {
     await writeFixture('1.0.0-rc.5', '1.0.0-rc.4', '1.0.0-rc.4')
     const run = (args: string[]) =>
       spawnSync(process.execPath, [scriptPath, ...args], {

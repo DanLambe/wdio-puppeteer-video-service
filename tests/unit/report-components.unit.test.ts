@@ -403,6 +403,113 @@ describe('report identity and media checks', () => {
     const reasonOf = (model: ReportModel, uid: string) =>
       model.items.find((item) => item.id === `0-0-${uid}-1`)?.captureReason
 
+    it('accepts a uniquely spelled spec ID across case and separator differences on a retry', async () => {
+      const model = await report(
+        [specCapture('A', upper)],
+        [
+          {
+            ...outcome('retry'),
+            spec: '.\\Tests\\admin.ts',
+            attempt: 2,
+            specEntryId: 'A',
+          },
+        ],
+      )
+      expect(model.items.map((item) => item.captureReason)).toEqual(['A'])
+      expect(model.diagnostics).toEqual([])
+    })
+
+    it('rejects an ambiguous spelling even when a spec ID was supplied', async () => {
+      const model = await report(
+        [specCapture('A', upper), specCapture('B', lower)],
+        [{ ...outcome('unknown'), spec: 'tests/Admin.ts', specEntryId: 'A' }],
+      )
+      expect(reasonOf(model, 'unknown')).toBeUndefined()
+      expect(model.diagnostics).toContainEqual(
+        expect.objectContaining({ code: 'ambiguous-test-outcome' }),
+      )
+    })
+
+    it('accepts grouped files only from the fragment containing the outcome', async () => {
+      const runId = 'identity-run'
+      const grouped = (uid: string, specs: string[]) => ({
+        ...createFragment(runId, completedAt, [
+          { ...outcome(uid), spec: 'tests/cart.ts', specEntryId: 'A' },
+        ]),
+        specs,
+      })
+      const model = await createReportModel({
+        outputDir: await createTempDir(),
+        runId,
+        initialDiagnostics: [],
+        run: createRun(runId, [specCapture('A', upper)]),
+        fragments: [
+          grouped('shared', ['.\\Tests\\ADMIN.ts', 'tests/CART.ts']),
+          grouped('foreign', ['tests/cart.ts', 'tests/other.ts']),
+          grouped('unlisted', [upper, 'tests/other.ts']),
+        ],
+      })
+      expect(reasonOf(model, 'shared')).toBe('A')
+      expect(reasonOf(model, 'foreign')).toBeUndefined()
+      expect(reasonOf(model, 'unlisted')).toBeUndefined()
+      expect(model.diagnostics.map((item) => item.code)).toEqual([
+        'unmatched-test-outcome',
+        'unmatched-test-outcome',
+      ])
+    })
+
+    it('shares only the indicated spec recording across tests and retries', async () => {
+      const model = await report(
+        [specCapture('A', upper), specCapture('B', upper)],
+        [
+          { ...outcome('later'), spec: upper, specEntryId: 'B' },
+          { ...outcome('first'), spec: upper, specEntryId: 'A' },
+          { ...outcome('retry'), spec: upper, specEntryId: 'A', attempt: 2 },
+        ],
+      )
+      expect(reasonOf(model, 'later')).toBe('B')
+      expect(reasonOf(model, 'first')).toBe('A')
+      expect(
+        model.items.find((item) => item.attempt === 2)?.captureReason,
+      ).toBe('A')
+      expect(model.diagnostics).toEqual([])
+    })
+
+    it('reports multiple spec recordings without an entry ID as ambiguous', async () => {
+      const model = await report(
+        [specCapture('A', upper), specCapture('B', upper)],
+        [inSpec(outcome('legacy'), upper)],
+      )
+      expect(reasonOf(model, 'legacy')).toBeUndefined()
+      expect(model.diagnostics).toContainEqual(
+        expect.objectContaining({ code: 'ambiguous-test-outcome' }),
+      )
+    })
+
+    it('never substitutes another recording for a missing or foreign spec ID', async () => {
+      const model = await report(
+        [
+          specCapture('local', upper),
+          specCapture('other-spec', lower),
+          { ...specCapture('other-worker', upper), cid: '0-1' },
+          { ...specCapture('other-run', upper), runId: 'different' },
+          inSpec(entry('test'), upper),
+        ],
+        ['lost', 'other-spec', 'other-worker', 'other-run', 'test'].map(
+          (specEntryId) => ({
+            ...outcome(specEntryId),
+            spec: upper,
+            specEntryId,
+          }),
+        ),
+      )
+      expect(
+        model.diagnostics.filter(
+          (item) => item.code === 'unmatched-test-outcome',
+        ),
+      ).toHaveLength(5)
+    })
+
     it.each(['recorded', 'reversed'] as const)(
       'keeps same-titled tests on their own spec captures in %s order',
       async (order) => {
@@ -629,6 +736,58 @@ describe('report identity and media checks', () => {
         expect(model.diagnostics).toEqual([])
       },
     )
+  })
+
+  it('matches repeated attempts by worker start even when fragments arrive in reverse order', async () => {
+    const runId = 'identity-run'
+    const worker = (uid: string, start: string) => ({
+      ...createFragment(runId, completedAt, [
+        { ...outcome(uid, 'suite same title'), attempt: 2 },
+      ]),
+      startedAt: start,
+    })
+    const model = await createReportModel({
+      outputDir: await createTempDir(),
+      runId,
+      initialDiagnostics: [],
+      fragments: [worker('second', completedAt), worker('first', startedAt)],
+      run: createRun(
+        runId,
+        ['first', 'second'].map((id) => ({
+          ...entry(id, 'suite same title'),
+          attempt: 2,
+        })),
+      ),
+    })
+    expect(model.items.map((item) => [item.id, item.captureReason])).toEqual([
+      ['0-0-first-2', 'first'],
+      ['0-0-second-2', 'second'],
+    ])
+    expect(model.diagnostics).toEqual([])
+  })
+
+  it('keeps steps together within each nested scenario retry even when effective attempts coincide', async () => {
+    const model = await report(
+      ['first', 'second'].map((id) => ({
+        ...entry(id, 'same title'),
+        attempt: 2,
+      })),
+      [0, 1].flatMap((scenarioRetry) =>
+        ['given', 'then'].map((uid) => ({
+          ...outcome(uid),
+          attempt: 2,
+          ...(scenarioRetry ? { scenarioRetry } : {}),
+          test: { name: uid, containerName: 'same title', parent: 'pickle' },
+        })),
+      ),
+    )
+    expect(model.items.map((item) => item.captureReason)).toEqual([
+      'first',
+      'second',
+      'first',
+      'second',
+    ])
+    expect(model.diagnostics).toEqual([])
   })
 
   it('matches a scenario-level Cucumber outcome to its recorded scenario name', async () => {
@@ -954,3 +1113,109 @@ describe('report model and HTML renderer', () => {
 
 const digestOf = (content: string): string =>
   `sha256-${createHash('sha256').update(content, 'utf8').digest('base64')}`
+
+describe('report navigation for larger suites', () => {
+  const mediaItem = (
+    index: number,
+    overrides: Partial<ReportModel['items'][number]> = {},
+  ): ReportModel['items'][number] => ({
+    id: `item-${index.toString()}`,
+    status: 'failed',
+    spec: 'tests/specs/Checkout.ts',
+    browser: 'chrome 140',
+    testName: `Pays By Card ${index.toString()}`,
+    attempt: 1,
+    retried: false,
+    durationMs: 25,
+    media: [
+      {
+        path: `video-${index.toString()}.webm`,
+        href: `./video-${index.toString()}.webm`,
+        mimeType: 'video/webm',
+        size: 1024 * 1024,
+        available: true,
+      },
+    ],
+    ...overrides,
+  })
+  const modelOf = (
+    items: ReportModel['items'],
+    extra: Partial<ReportModel> = {},
+  ): ReportModel => ({
+    runId: 'navigation',
+    generatedAt: completedAt,
+    diagnostics: [],
+    items,
+    ...extra,
+  })
+
+  it('summarizes the retained videos and links the manifest', () => {
+    const html = renderStaticVideoReport(
+      modelOf(
+        [
+          mediaItem(1),
+          mediaItem(2),
+          mediaItem(3, {
+            media: [
+              {
+                path: 'gone.webm',
+                href: './gone.webm',
+                mimeType: 'video/webm',
+                size: 5,
+                available: false,
+              },
+            ],
+          }),
+        ],
+        { manifestFileName: 'manifest.json' },
+      ),
+    )
+
+    expect(html).toContain(
+      '<span class="summary summary-videos">videos: 2 (2.0 MiB)</span>',
+    )
+    expect(html).toContain(
+      '<a class="summary summary-link" href="./manifest.json">manifest.json</a>',
+    )
+    expect(renderStaticVideoReport(modelOf([mediaItem(1)]))).not.toContain(
+      'manifest.json',
+    )
+  })
+
+  it('makes every card searchable by its test, spec, browser and errors', () => {
+    const html = renderStaticVideoReport(
+      modelOf([
+        mediaItem(1, {
+          fullName: 'Checkout <Card>',
+          errors: [{ message: 'Expected TOTAL', stack: 'at secret-stack' }],
+        }),
+      ]),
+    )
+
+    expect(html).toContain('<input type="search" id="search-filter"')
+    expect(html).toContain(
+      'data-search="pays by card 1 checkout &lt;card&gt; tests/specs/checkout.ts chrome 140 expected total"',
+    )
+    expect(html).not.toMatch(/data-search="[^"]*secret-stack/u)
+  })
+
+  it('loads video metadata only on demand in a report with many videos', () => {
+    const items = (count: number) =>
+      Array.from({ length: count }, (_, index) => mediaItem(index))
+
+    expect(renderStaticVideoReport(modelOf(items(20)))).toContain(
+      '<video controls preload="metadata">',
+    )
+    const large = renderStaticVideoReport(modelOf(items(21)))
+    expect(large).toContain('<video controls preload="none">')
+    expect(large).not.toContain('preload="metadata"')
+  })
+
+  it('limits metadata requests for shared files without inflating retained bytes', () => {
+    const html = renderStaticVideoReport(
+      modelOf(Array.from({ length: 21 }, () => mediaItem(1))),
+    )
+    expect(html.match(/preload="none"/gu)).toHaveLength(21)
+    expect(html).toContain('videos: 1 (1.0 MiB)')
+  })
+})

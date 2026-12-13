@@ -8,6 +8,7 @@
       "!coverage",
       "!tests/results",
       "!.changeset",
+      "!!.*/worktrees",
       "!!.local-review",
       "!!.webdriverio-skills"
     ]

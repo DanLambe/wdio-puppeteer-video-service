@@ -56,8 +56,12 @@ class FakeManifest implements RecordingManifestPort {
     this.events = events
   }
 
-  async beginEntity(input: { scope: 'spec' | 'test' }): Promise<string> {
+  async beginEntity(input: {
+    scope: 'spec' | 'test'
+    attempt?: number
+  }): Promise<string> {
     this.events.push(`manifest:begin:${input.scope}`)
+    this.attempts.push(input.attempt ?? 1)
     this.currentEntryId ??= 'entry-1'
     return this.currentEntryId
   }
@@ -78,19 +82,19 @@ class FakeManifest implements RecordingManifestPort {
   }
 
   async recordSkippedEntity(
-    input: { scope: 'spec' | 'test'; test?: { title?: string } },
+    input: {
+      scope: 'spec' | 'test'
+      test?: { title?: string }
+      attempt?: number
+    },
     options: { reason: string; result: string },
   ): Promise<string> {
+    this.attempts.push(input.attempt ?? 1)
     this.events.push(
       `manifest:skipped:${input.scope}:${input.test?.title ?? ''}:${options.result}`,
     )
     this.completed.push(options)
     return 'skipped-entry'
-  }
-
-  setCurrentAttempt(attempt: number): void {
-    this.events.push(`manifest:attempt:${attempt.toString()}`)
-    this.attempts.push(attempt)
   }
 }
 
@@ -125,6 +129,13 @@ const createHarness = (
         return harnessOptions.finalization
       }
       return { deferred: false, paths: keepArtifacts ? paths : [] }
+    },
+    finalizeMediaWithoutOutcome: async () => {
+      events.push('media:finalize-without-outcome')
+      if (harnessOptions.finalizeError) {
+        throw harnessOptions.finalizeError
+      }
+      return harnessOptions.finalization ?? { deferred: false, paths }
     },
     getAvailability: () => harnessOptions.availability ?? { available: true },
     getRecordedPaths: () => paths,
@@ -190,7 +201,7 @@ const createHarness = (
 }
 
 describe('worker recording coordinator', () => {
-  it('infers retry-only attempts after eligibility and starts the retry', async () => {
+  it('infers retry-only attempts and starts the retry', async () => {
     const harness = createHarness({ recording: { attempts: 'retries' } })
     const entity = createEntity()
 
@@ -285,6 +296,26 @@ describe('worker recording coordinator', () => {
       result: scenario.expectedResult ?? 'unknown',
     })
   })
+
+  it.each(['filtered', PARALLEL_MODE_UNSUPPORTED_REASON])(
+    'keeps worker retries on %s entries',
+    async (reason) => {
+      const harness = createHarness(
+        {},
+        { availability: { available: false, reason } },
+      )
+      harness.coordinator.configureSession({
+        framework: 'mocha',
+        manifest: harness.manifest,
+        specFileRetryAttempt: 1,
+      })
+      await harness.coordinator.beginEntity(
+        createEntity('retry', { _currentRetry: 1 }),
+      )
+      expect(harness.manifest.attempts).toEqual([2])
+      expect(harness.starts).toHaveLength(0)
+    },
+  )
 
   it('aggregates spec results and finalizes one spec recording', async () => {
     const harness = createHarness({

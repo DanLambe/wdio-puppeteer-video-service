@@ -1,10 +1,57 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import type { CDPSession, Page } from 'puppeteer-core'
 import { expect, it, vi } from 'vitest'
 import { nodeProcess, systemClock } from '../../src/service/boundaries.js'
 import { terminateFfmpegProcessTree } from '../../src/service/process-supervisor.js'
+import {
+  createInProcessRecordingSlotState,
+  RecordingSlotScheduler,
+} from '../../src/service/recording-slots.js'
 import { recordScreencast } from '../../src/service/screencast-recorder.js'
+
+it('hands a timed recording start both the local slot and its released file lease', async () => {
+  const lockDir = await fs.mkdtemp(path.join(os.tmpdir(), 'recording-start-'))
+  const state = createInProcessRecordingSlotState()
+  const create = () =>
+    new RecordingSlotScheduler(
+      {
+        maxConcurrentRecordings: 1,
+        maxGlobalRecordings: 1,
+        globalRecordingLockDir: lockDir,
+        recordingStartMode: 'fast-fail',
+        recordingStartTimeoutMs: 2000,
+        runId: 'handoff',
+      },
+      () => {},
+      { inProcessState: state },
+    )
+  const holder = create()
+  const next = create()
+  try {
+    await expect(holder.acquire()).resolves.toBe(true)
+    const lease = holder.ownedGlobalRecordingSlotPath
+    expect(lease).toBe(path.join(lockDir, 'handoff', 'slot-1.lock'))
+    const waiting = next.acquire()
+    expect(state.waiters).toHaveLength(1)
+    expect(next.ownsGlobalRecordingSlot).toBe(false)
+    await holder.release()
+    await expect(waiting).resolves.toBe(true)
+    expect(next.ownedGlobalRecordingSlotPath).toBe(lease)
+    expect(state.activeSlots).toBe(1)
+    await next.release()
+    expect(state.activeSlots).toBe(0)
+    expect(state.waiters).toHaveLength(0)
+    expect(await fs.readdir(next.resolveLockDir())).toEqual([])
+  } finally {
+    await holder.release()
+    await next.release()
+    await fs.rm(lockDir, { force: true, recursive: true })
+  }
+})
 
 // A wrapper and its encoder child exercise real tree ownership. On Windows
 // detachment prevents libuv's job cleanup from hiding a single-process kill;

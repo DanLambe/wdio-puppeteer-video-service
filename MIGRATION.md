@@ -12,6 +12,11 @@ picks them up.
 
 ## Upgrade the packages together
 
+Use the latest Node.js 26.x or 24.x before installing. The minimum versions
+for 2.x are 26.12.1 and 24.22.1 respectively, matching WebdriverIO 10.2.
+Node.js 25 is unsupported. Older runtimes can cause npm to select an older
+WebdriverIO 10 release when resolving a range.
+
 2.0 requires WebdriverIO `>=10.1.0 <11` and Puppeteer Core `>=25.0.2 <26`.
 Move every WebdriverIO package to 10 in the same install, including the
 framework, reporters and `expect-webdriverio` 8:

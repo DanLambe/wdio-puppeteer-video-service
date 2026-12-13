@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import WDIOReporter, {
   type RunnerStats,
   type SuiteStats,
+  type Test,
   type TestStats,
 } from '@wdio/reporter'
 import {
@@ -24,6 +25,14 @@ import {
   readManifestRunContext,
   readManifestWorkerContext,
 } from './service/manifest-runtime.js'
+import {
+  describeUnsupportedWorker,
+  MULTIREMOTE_UNSUPPORTED_REASON,
+} from './service/protocol.js'
+import { trackSpecEntry } from './service/spec-association.js'
+
+// WDIO 10.1 keeps these fields on the event. 10.2 also exposes them on stats.
+type ReporterTestStats = TestStats & Pick<Test, 'file' | 'parentUid'>
 
 interface PendingReporterFragment {
   schemaVersion: typeof REPORTER_FRAGMENT_SCHEMA_VERSION
@@ -34,6 +43,7 @@ interface PendingReporterFragment {
   reportFileName: string
   startedAt: string
   outcomes: ReporterTestOutcome[]
+  notRecordedReason?: string
 }
 
 const stderrWriteStream = {
@@ -53,6 +63,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
   private _fragment: PendingReporterFragment | undefined
   private _outputDir: string
   private _runnerRetry = 0
+  private _specEntry: ReturnType<typeof trackSpecEntry> | undefined
   private readonly _capturedOutcomes = new Set<string>()
   private _flushComplete = true
 
@@ -78,7 +89,15 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     )
     this._outputDir = context?.outputDir ?? this._outputDir
     this._runnerRetry = workerContext?.specFileRetryAttempt ?? 0
+    this._specEntry?.dispose()
+    this._specEntry = context
+      ? trackSpecEntry(context.runId, runnerStats.cid)
+      : undefined
     this._capturedOutcomes.clear()
+    // The service skips these workers before they start, as `shouldRun` does.
+    const notRecordedReason = runnerStats.isMultiRemote
+      ? MULTIREMOTE_UNSUPPORTED_REASON
+      : describeUnsupportedWorker(runnerStats.capabilities)
     this._fragment = {
       schemaVersion: REPORTER_FRAGMENT_SCHEMA_VERSION,
       runId: context?.runId ?? `unassociated-${randomUUID()}`,
@@ -88,6 +107,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
       reportFileName: this._reportFileName,
       startedAt: runnerStats.start.toISOString(),
       outcomes: [],
+      ...(notRecordedReason ? { notRecordedReason } : {}),
     }
   }
 
@@ -115,12 +135,28 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     this._captureOutcome(testStats, false)
   }
 
+  override onSuiteEnd(suite: SuiteStats): void {
+    this._finishScenario(suite)
+  }
+
+  override onSuiteRetry(suite: SuiteStats): void {
+    this._finishScenario(suite)
+  }
+
+  private _finishScenario(suite: SuiteStats): void {
+    if (suite.type === 'scenario') {
+      this._specEntry?.finishEntity()
+    }
+  }
+
   override onRunnerEnd(_runnerStats: RunnerStats): void {
     const fragment = this._fragment
     if (!fragment) {
       return
     }
     this._fragment = undefined
+    this._specEntry?.dispose()
+    this._specEntry = undefined
     const completedFragment: ReporterFragmentV1 = {
       ...fragment,
       completedAt: new Date().toISOString(),
@@ -142,17 +178,19 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     if (!fragment) {
       return
     }
-    const scenarioSuite = this._resolveScenarioSuite()
+    const scenarioSuite = this._resolveScenarioSuite(testStats)
     // Cucumber records a scenario retry on the enclosing suite rather than on
     // the step stats, so both sources must be considered. Mirror the service's
     // `Math.max` precedence so manifest and reporter attempts stay joinable.
-    const attempt =
-      Math.max(
-        this._runnerRetry + normalizeRetryCount(testStats.retries),
-        normalizeRetryCount(scenarioSuite?.retries),
-      ) + 1
+    const frameworkRetry = Math.max(
+      normalizeRetryCount(testStats.retries),
+      normalizeRetryCount(scenarioSuite?.retries),
+    )
+    const attempt = Math.max(this._runnerRetry, frameworkRetry) + 1
     const status = normalizeTestStatus(testStats.state)
-    const deduplicationKey = `${testStats.uid}\0${attempt.toString()}\0${status}`
+    // A framework retry in a retried worker can have the same effective
+    // attempt and status as its previous execution.
+    const deduplicationKey = `${testStats.uid}\0${frameworkRetry.toString()}\0${status}`
     if (this._capturedOutcomes.has(deduplicationKey)) {
       return
     }
@@ -162,13 +200,13 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     const parent = testStats.parent?.trim()
     const containerName = scenarioSuite?.title.trim()
     const testName = testStats.title?.trim() || fullName || 'unknown test'
+    const specEntryId = this._specEntry?.current
     fragment.outcomes.push({
       uid: testStats.uid,
+      ...(specEntryId !== undefined ? { specEntryId } : {}),
       runId: fragment.runId,
       cid: fragment.cid,
-      spec: normalizeReporterSpec(
-        this.currentSpec ?? fragment.specs[0] ?? 'unknown-spec',
-      ),
+      spec: this._resolveSpec(testStats, scenarioSuite, fragment.specs),
       browser: fragment.browser,
       test: {
         name: testName,
@@ -177,6 +215,9 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
         ...(containerName ? { containerName } : {}),
       },
       attempt,
+      ...(containerName && frameworkRetry > 0
+        ? { scenarioRetry: frameworkRetry }
+        : {}),
       retried: retryEvent || attempt > 1,
       status,
       durationMs: Math.max(0, Math.floor(testStats.duration)),
@@ -185,12 +226,45 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
         : {}),
       ...(errors.length > 0 ? { errors } : {}),
     })
+    // All the steps of a Cucumber scenario share its recording, including
+    // any remaining steps after a reload.
+    if (!scenarioSuite) {
+      this._specEntry?.finishEntity()
+    }
   }
 
-  private _resolveScenarioSuite(): SuiteStats | undefined {
-    return [...this.currentSuites]
-      .reverse()
-      .find((suite) => suite.type === 'scenario')
+  private _resolveSpec(
+    test: ReporterTestStats,
+    scenario: SuiteStats | undefined,
+    specs: readonly string[],
+  ): string {
+    // Grouped runners can leave currentSpec on the first file. WDIO 10.1
+    // supplies the file on the suite, while 10.2 also carries it on the test.
+    if (specs.length > 1) {
+      const file =
+        test.file || scenario?.file || this.currentSuites.at(-1)?.file
+      if (file) {
+        return normalizeReporterSpec(file)
+      }
+    }
+    return normalizeReporterSpec(this.currentSpec ?? specs[0] ?? 'unknown-spec')
+  }
+
+  private _resolveScenarioSuite(
+    test: ReporterTestStats,
+  ): SuiteStats | undefined {
+    if (test.parentUid !== undefined) {
+      const parent = test.parentUid && this.suites[test.parentUid]
+      return parent && parent.type === 'scenario' ? parent : undefined
+    }
+    // WDIO 10.1 stores the step on its suite but drops parentUid from the
+    // stats. Concurrent scenarios need not finish in stack order.
+    const scenarios = this.currentSuites.filter(
+      (suite) => suite.type === 'scenario',
+    )
+    return scenarios.length === 1
+      ? scenarios[0]
+      : scenarios.find((suite) => suite.tests.includes(test))
   }
 }
 
