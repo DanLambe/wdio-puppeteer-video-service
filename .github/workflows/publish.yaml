@@ -87,7 +87,7 @@ jobs:
         run: corepack npm ci --ignore-scripts
 
       - name: Verify npm Signatures
-        run: corepack npm audit signatures
+        run: corepack npm run audit:signatures
 
       - name: Run Release Checks
         run: corepack npm run release:check

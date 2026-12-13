@@ -32,7 +32,7 @@ jobs:
         run: corepack npm run check:install-scripts
 
       - name: Verify npm Signatures
-        run: corepack npm audit signatures
+        run: corepack npm run audit:signatures
 
       - name: Run Lint
         run: corepack npm run lint
@@ -80,7 +80,7 @@ jobs:
         run: corepack npm ci --ignore-scripts
 
       - name: Verify npm Signatures
-        run: corepack npm audit signatures
+        run: corepack npm run audit:signatures
 
       - name: Rebuild E2E Binary Dependencies
         run: corepack npm rebuild esbuild ffmpeg-static
@@ -160,7 +160,7 @@ jobs:
         run: corepack npm ci --ignore-scripts
 
       - name: Verify npm Signatures
-        run: corepack npm audit signatures
+        run: corepack npm run audit:signatures
 
       - name: Rebuild Browser Test Dependencies
         run: corepack npm rebuild esbuild ffmpeg-static

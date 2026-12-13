@@ -120,7 +120,7 @@
     "sbom": "tsx scripts/generate-sbom.ts",
     "release:notes": "tsx scripts/preview-release-notes.ts",
     "audit": "corepack npm audit",
-    "audit:signatures": "corepack npm audit signatures",
+    "audit:signatures": "node scripts/verify-npm-signatures.ts",
     "audit:fix": "corepack npm audit fix --package-lock-only --ignore-scripts",
     "audit:fix:latest": "corepack npm audit fix --package-lock-only --ignore-scripts --min-release-age=0",
     "check:install-scripts": "tsx scripts/check-install-scripts.ts",
