@@ -116,6 +116,34 @@ describe('install script approval check', () => {
 })
 
 describe('install script policy in CI', () => {
+  it('runs spool recovery only after preparing FFmpeg on both PR platforms', async () => {
+    const jobs = splitJobs(await readWorkflow('pull-request-checks.yaml'))
+    const recovery = 'npm run test:integration:spool-recovery'
+    expect(jobs.get('verify')).not.toContain(recovery)
+    for (const name of ['e2e', 'windows-advanced']) {
+      const job = jobs.get(name) ?? ''
+      const rebuild = job.indexOf('npm rebuild esbuild ffmpeg-static')
+      expect(rebuild, name).toBeGreaterThan(-1)
+      expect(job.indexOf(recovery), name).toBeGreaterThan(rebuild)
+    }
+  })
+
+  it('includes spool recovery in the release matrix after the FFmpeg rebuild', async () => {
+    const validation = splitJobs(await readWorkflow('release-validation.yaml'))
+    const core = validation.get('core') ?? ''
+    const rebuild = core.indexOf('npm rebuild esbuild ffmpeg-static')
+    expect(rebuild).toBeGreaterThan(-1)
+    expect(core.indexOf('npm run release:check')).toBeGreaterThan(rebuild)
+    const { scripts } = JSON.parse(
+      await fs.readFile('package.json', 'utf8'),
+    ) as {
+      scripts: Record<string, string>
+    }
+    expect(scripts['release:check']).toContain(
+      'npm run test:integration:spool-recovery',
+    )
+  })
+
   it('keeps the repository min-release-age policy in every workflow', async () => {
     const [npmConfig, names] = await Promise.all([
       fs.readFile('.npmrc', 'utf8'),
