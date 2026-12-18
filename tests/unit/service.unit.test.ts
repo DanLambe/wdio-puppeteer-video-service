@@ -7,6 +7,7 @@ import WdioPuppeteerVideoLauncher from '../../src/launcher.js'
 import { nodeFileSystem } from '../../src/service/boundaries.js'
 import { FfmpegRuntime } from '../../src/service/ffmpeg-runtime.js'
 import { WorkerRecordingCoordinator } from '../../src/service/worker-recording-coordinator.js'
+import { WdioPuppeteerVideoWorkerRuntime } from '../../src/service/worker-runtime.js'
 import WdioPuppeteerVideoService from '../../src/service.js'
 
 const RETRY_RECORDING_SPEC_PATH = 'tests/advanced/specs/retry-recording.spec.ts'
@@ -61,9 +62,12 @@ const primeRetryStateForSecondWorker = async (
 
 const createRetryWorkerHarness = (
   outputDir: string,
-): { workerService: WdioPuppeteerVideoService; seenRetryCounts: number[] } => {
+): {
+  workerService: WdioPuppeteerVideoWorkerRuntime
+  seenRetryCounts: number[]
+} => {
   const seenRetryCounts: number[] = []
-  const workerService = new WdioPuppeteerVideoService(
+  const workerService = new WdioPuppeteerVideoWorkerRuntime(
     {
       outputDir,
       recording: { attempts: 'retries' },
@@ -89,7 +93,7 @@ const createRetryWorkerHarness = (
 }
 
 const runSpecFileRetryBeforeTest = async (
-  workerService: WdioPuppeteerVideoService,
+  workerService: WdioPuppeteerVideoWorkerRuntime,
   workerConfig: Record<string, unknown>,
   workerCapabilities: WebdriverIO.Capabilities,
   specs: string[],
@@ -125,9 +129,14 @@ describe('WdioPuppeteerVideoService worker adapter', () => {
       .spyOn(FfmpegRuntime.prototype, 'ensureReady')
       .mockResolvedValue(true)
     const runFfmpeg = vi.fn(async () => true)
-    const service = new WdioPuppeteerVideoService({}, undefined, undefined, {
-      runFfmpeg,
-    })
+    const service = new WdioPuppeteerVideoWorkerRuntime(
+      {},
+      undefined,
+      undefined,
+      {
+        runFfmpeg,
+      },
+    )
     const browser = {
       sessionId: 'abc123',
       isMultiRemote: false,
@@ -196,7 +205,7 @@ describe('WdioPuppeteerVideoService worker adapter', () => {
 
   it('warns and leaves the worker usable when output directory creation fails', async () => {
     const messages: string[] = []
-    const service = new WdioPuppeteerVideoService(
+    const service = new WdioPuppeteerVideoWorkerRuntime(
       { outputDir: 'blocked-output', logLevel: 'warn' },
       undefined,
       undefined,

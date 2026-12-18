@@ -1,5 +1,6 @@
 import WdioPuppeteerVideoService, { launcher } from '../../src/index.js'
 import { DEFAULT_SPOOL_LIMITS } from '../../src/service/spool-budget.js'
+import { WdioPuppeteerVideoWorkerRuntime } from '../../src/service/worker-runtime.js'
 import type { WdioPuppeteerVideoServiceOptions } from '../../src/types.js'
 
 /**
@@ -16,7 +17,9 @@ if (!Number.isInteger(promoteBytes) || promoteBytes < 1) {
   )
 }
 
-export default class PromoteLimitService extends WdioPuppeteerVideoService {
+export default class PromoteLimitService extends WdioPuppeteerVideoWorkerRuntime {
+  static shouldRun = WdioPuppeteerVideoService.shouldRun
+
   constructor(
     options?: WdioPuppeteerVideoServiceOptions,
     capabilities?: unknown,

@@ -17,6 +17,7 @@ import {
   createWorkerRecordingCoordinator,
   type WorkerRecordingCoordinatorPort,
 } from '../../src/service/worker-recording-coordinator.js'
+import { WdioPuppeteerVideoWorkerRuntime } from '../../src/service/worker-runtime.js'
 import WdioPuppeteerVideoService from '../../src/service.js'
 
 const tempDirs: string[] = []
@@ -232,7 +233,7 @@ describe('service manifest hooks', () => {
     const config: Record<string, unknown> = { framework: 'mocha' }
     assignWorkerConfiguration(config, '3-2', context)
     let failTeardown = true
-    const service = new WdioPuppeteerVideoService(
+    const service = new WdioPuppeteerVideoWorkerRuntime(
       {
         outputDir,
         failurePolicy: 'error',

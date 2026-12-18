@@ -25,10 +25,10 @@ export type AllureAttachmentMode = 'failures' | 'retained'
 export type CaptureEncoding = 'live' | 'auto' | 'deferred'
 
 export interface RecordingFilterOptions {
-  includeSpecs?: string[]
-  excludeSpecs?: string[]
-  includeTags?: string[]
-  excludeTags?: string[]
+  includeSpecs?: readonly string[]
+  excludeSpecs?: readonly string[]
+  includeTags?: readonly string[]
+  excludeTags?: readonly string[]
 }
 
 export interface RecordingOptions {
@@ -110,7 +110,7 @@ export interface ProcessingTranscodeOptions {
    * Appended after the defaults, `-preset veryfast -crf 23`, so these win. The
    * `ci` profile defaults to `-crf 28 -threads 1`.
    */
-  ffmpegArgs?: string[]
+  ffmpegArgs?: readonly string[]
 }
 
 export interface ProcessingMergeOptions {
@@ -156,7 +156,7 @@ export interface ConcurrencyOptions {
 export interface ArtifactNamingOptions {
   /** @default 'test' */
   style?: ArtifactNameStyle
-  /** @default 180 on Windows and 255 on other platforms */
+  /** Segment filename limit, minimum 30. @default 180 on Windows and 255 on other platforms */
   maxLength?: number
   /** @default 'truncate' */
   overflow?: ArtifactNameOverflowStrategy

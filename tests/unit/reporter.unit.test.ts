@@ -187,6 +187,35 @@ afterEach(async () => {
 })
 
 describe('WdioPuppeteerVideoReporter', () => {
+  it.each(['', '  ', null, 42])('rejects invalid outputDir %j', (outputDir) => {
+    expect(
+      () => new WdioPuppeteerVideoReporter({ outputDir: outputDir as string }),
+    ).toThrow(/outputDir.*non-empty string/u)
+  })
+
+  it('creates and writes fragments in the same trimmed directory as the service', async () => {
+    const root = await createTempDir()
+    const outputDir = path.join(root, 'custom videos')
+    const reporter = new WdioPuppeteerVideoReporter({
+      outputDir: `${outputDir}  `,
+    })
+    expect(await fs.readdir(root)).toEqual(['custom videos'])
+
+    // Without launcher context the reporter must use its own normalized path.
+    const runner = {
+      cid: '0-0',
+      config: {},
+      specs: [],
+      capabilities: { browserName: 'chrome' },
+      start: new Date(),
+    } as unknown as RunnerStats
+    reporter.onRunnerStart(runner)
+    reporter.onRunnerEnd(runner)
+    await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
+    expect(await fs.readdir(outputDir)).toContain('.wdio-video-report')
+    expect(await fs.readdir(root)).toEqual(['custom videos'])
+  })
+
   it('uses stderr as the default diagnostic stream', async () => {
     const outputDir = await createTempDir()
     const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true)

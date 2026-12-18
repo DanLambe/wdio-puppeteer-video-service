@@ -330,7 +330,7 @@ describe('recording policy', () => {
     })
 
     const transcodeProcessing = resolveServiceConfiguration({
-      processing: { transcode: { enabled: true } },
+      processing: { format: 'mp4', transcode: { enabled: true } },
     }).options.processing
     expect(resolveProcessingOperation(transcodeProcessing)).toBe('transcode')
     expect(resolveProcessingOperation(baseProcessing)).toBeUndefined()
@@ -376,7 +376,7 @@ describe('recording policy', () => {
           result: 'failed',
           paths,
           processing: resolveServiceConfiguration({
-            processing: { transcode: { enabled: true } },
+            processing: { format: 'mp4', transcode: { enabled: true } },
           }).options.processing,
         }),
       ).toEqual({
@@ -402,7 +402,7 @@ describe('recording policy', () => {
         result: 'failed',
         paths: ['part1.webm'],
         processing: resolveServiceConfiguration({
-          processing: { transcode: { enabled: true } },
+          processing: { format: 'mp4', transcode: { enabled: true } },
         }).options.processing,
         processingFailure: 'Transcode failed',
         tabs,

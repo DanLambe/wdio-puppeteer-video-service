@@ -1,5 +1,6 @@
 import { readdir, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
+import { computeMaxSlugLength } from '../../src/service/normalization.js'
 import { probeMediaFile } from './media-probe.js'
 
 type VideoFileNameStyle = 'test' | 'testFull' | 'session' | 'sessionFull'
@@ -13,6 +14,7 @@ interface VideoArtifactAssertionOptions {
   /** Merging keeps the original segments beside the merged file. */
   segmentPartsKept?: boolean
   fileNameStyle?: VideoFileNameStyle
+  maxSlugLength?: number
   expectedCodec?: string
   expectedWidth?: number
   expectedHeight?: number
@@ -53,15 +55,12 @@ const isLowerAlphaNumericChar = (char: string): boolean => {
   return (code >= 97 && code <= 122) || (code >= 48 && code <= 57)
 }
 
-const escapeRegExp = (value: string): string => {
-  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)
-}
-
-const toTitlePattern = (
+export const createVideoTitleMatcher = (
   title: string,
-  mergeSegmentsEnabled: boolean,
-  fileNameStyle: VideoFileNameStyle,
-): RegExp => {
+  maxSlugLength: number,
+  mergeSegmentsEnabled = false,
+  fileNameStyle: VideoFileNameStyle = 'test',
+): ((name: string) => boolean) => {
   const suffix = mergeSegmentsEnabled
     ? String.raw`\.(mp4|webm)$`
     : String.raw`_part\d+\.(mp4|webm)$`
@@ -69,17 +68,38 @@ const toTitlePattern = (
   const retryToken = String.raw`(?:_retry\d+)?`
 
   if (fileNameStyle === 'session') {
-    return new RegExp(`^[a-z0-9]{1,12}${retryToken}${runToken}${suffix}`)
+    const pattern = new RegExp(
+      `^[a-z0-9]{1,12}${retryToken}${runToken}${suffix}`,
+    )
+    return (name) => pattern.test(name)
   }
 
   if (fileNameStyle === 'sessionFull') {
-    return new RegExp(`^[a-z0-9_]{8,64}${retryToken}${runToken}${suffix}`)
+    const pattern = new RegExp(
+      `^[a-z0-9_]{8,64}${retryToken}${runToken}${suffix}`,
+    )
+    return (name) => pattern.test(name)
   }
 
-  const slug = toFileToken(title)
-  return new RegExp(
-    `^${escapeRegExp(slug)}_[a-z0-9]{1,12}_[a-f0-9]{8}${retryToken}${runToken}${suffix}`,
+  const token = toFileToken(title)
+  const pattern = new RegExp(
+    `^(?:([a-z0-9_]+)_)?([a-z0-9]{1,12}_[a-f0-9]{8}${retryToken})${runToken}${suffix}`,
   )
+  return (name) => {
+    const match = pattern.exec(name)
+    if (!match?.[2]) {
+      return false
+    }
+    // A title needs at least one character plus its separating underscore.
+    const remaining = maxSlugLength - match[2].length
+    if (!match[1]) {
+      return remaining === 0 || remaining === 1
+    }
+    const available = remaining - 1
+    return (
+      available > 0 && match[1] === token.slice(0, available).replace(/_$/u, '')
+    )
+  }
 }
 
 const warnSmallFiles = async (
@@ -181,6 +201,7 @@ export const assertVideoArtifacts = async ({
   mergeSegmentsEnabled = false,
   segmentPartsKept = false,
   fileNameStyle = 'test',
+  maxSlugLength = computeMaxSlugLength({ outputDir: resultsDir }),
   expectedCodec,
   expectedWidth,
   expectedHeight,
@@ -223,10 +244,28 @@ export const assertVideoArtifacts = async ({
     expectedHeight,
   )
 
+  // Different tests can share a truncated prefix or lose the title entirely.
+  // Never count two parts of one recording toward two expected tests.
+  const matchedSlugs = new Set<string>()
   const missingTitles: string[] = []
   for (const title of expectedTitles) {
-    const pattern = toTitlePattern(title, mergeSegmentsEnabled, fileNameStyle)
-    const hasArtifact = mediaFiles.some((file) => pattern.test(file))
+    const matches = createVideoTitleMatcher(
+      title,
+      maxSlugLength,
+      mergeSegmentsEnabled,
+      fileNameStyle,
+    )
+    const hasArtifact = mediaFiles.some((file) => {
+      if (!matches(file)) {
+        return false
+      }
+      const slug = file.replace(/(?:_part\d+)?\.(?:mp4|webm)$/u, '')
+      if (matchedSlugs.has(slug)) {
+        return false
+      }
+      matchedSlugs.add(slug)
+      return true
+    })
     if (!hasArtifact) {
       missingTitles.push(title)
     }

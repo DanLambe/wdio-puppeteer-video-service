@@ -10,7 +10,12 @@ export type ReporterTestStatus =
   | 'pending'
   | 'unknown'
 
-export type WdioPuppeteerVideoReporterOptions = Partial<Reporters.Options> & {
+// Keep WDIO's declared options without its catch-all for third-party reporters.
+export type WdioPuppeteerVideoReporterOptions = {
+  [K in keyof Reporters.Options as string extends K
+    ? never
+    : K]?: Reporters.Options[K]
+} & {
   /** Name of the generated static report beneath the service output directory. */
   reportFileName?: string
 }

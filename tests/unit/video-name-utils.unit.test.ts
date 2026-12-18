@@ -133,6 +133,23 @@ describe('video-name-utils helpers', () => {
     expect(sessionOverflow.length).toBeLessThanOrEqual(24)
     expect(sessionOverflow).toContain('abcdef12')
 
+    const overflow = {
+      fileNameStyle: 'test',
+      fileNameOverflowStrategy: 'session',
+      maxSlugLength: 32,
+      sessionIdToken: 'abcdef12',
+      sessionIdFullToken: 'abcdef12_full',
+    } as const
+    expect(buildTestSlugFromMetadata(metadata, overflow)).toMatch(
+      /^abcdef12_[a-f0-9]{8}_retry3$/u,
+    )
+    expect(
+      buildTestSlugFromMetadata(
+        { ...metadata, testNameToken: 'pay ! now' },
+        overflow,
+      ),
+    ).toMatch(/^pay_now_abcdef12_[a-f0-9]{8}_retry3$/u)
+
     const sessionPreferred = buildTestSlugFromMetadata(metadata, {
       fileNameStyle: 'test',
       fileNameOverflowStrategy: 'session',

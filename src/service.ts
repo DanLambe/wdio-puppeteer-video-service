@@ -1,6 +1,5 @@
 import type { Frameworks, Services } from '@wdio/types'
 import type { Browser } from 'webdriverio'
-import type { WorkerCompositionOverrides } from './service/composition.js'
 import * as logging from './service/logging.js'
 import { describeUnsupportedWorker } from './service/protocol.js'
 import { WdioPuppeteerVideoWorkerRuntime } from './service/worker-runtime.js'
@@ -40,13 +39,11 @@ export default class WdioPuppeteerVideoService
     options: WdioPuppeteerVideoServiceOptions = {},
     capabilities?: unknown,
     config?: unknown,
-    compositionOverrides?: WorkerCompositionOverrides,
   ) {
     this.worker = new WdioPuppeteerVideoWorkerRuntime(
       options,
       capabilities,
       config,
-      compositionOverrides,
     )
   }
 

@@ -21,6 +21,7 @@ import {
   buildTestSlugFromMetadata,
   collectSlugMetadata,
 } from '../../src/video-name-utils.js'
+import { createVideoTitleMatcher } from '../utils/video-artifact-assertions.js'
 
 // Every file the service derives from a segment's name must fit one path
 // component: 255 bytes on ext4, APFS and overlayfs, 255 UTF-16 units on NTFS.
@@ -120,6 +121,99 @@ describe('file name budget', () => {
     // directory isolates the default from where the tests run.
     const outputDir = path.join(path.parse(process.cwd()).root, 'v')
     expect(computeMaxSlugLength({ outputDir }, 'win32')).toBe(166)
+  })
+
+  it.each(['live', 'deferred', 'auto'] as const)(
+    'allows room for complete Windows paths with %s encoding',
+    (encoding) => {
+      const outputDir = path.win32.join('C:/', 'x'.repeat(90))
+      const { maxSlugLength } = resolveServiceConfiguration(
+        { outputDir, capture: { encoding } },
+        'win32',
+      )
+      const { spool, ...published } = derivedNames('a'.repeat(maxSlugLength))
+      const paths = Object.values(published).map((name) =>
+        path.win32.join(outputDir, name),
+      )
+      if (encoding !== 'live') {
+        paths.push(path.win32.join(outputDir, '.wdio-video-spool', UUID, spool))
+      }
+      expect(Math.max(...paths.map((file) => file.length))).toBe(259)
+    },
+  )
+
+  it('keeps compact names when the Windows path target is exhausted', () => {
+    for (const length of [110, 125, 127, 140]) {
+      const outputDir = path.win32.join(
+        'C:/',
+        'x'.repeat(length),
+        'y'.repeat(length),
+      )
+      expect(computeMaxSlugLength({ outputDir }, 'win32')).toBe(16)
+    }
+  })
+
+  it('rejects an impossible segment limit and honors the smallest usable one', () => {
+    const configure = (maxLength: number) =>
+      resolveServiceConfiguration({ artifacts: { naming: { maxLength } } })
+    expect(() => configure(29)).toThrow(/artifacts.naming.maxLength.*30/u)
+    expect(() => configure(50.9)).toThrow(
+      /artifacts.naming.maxLength.*integer/u,
+    )
+    expect(() => configure(Infinity)).toThrow(
+      /artifacts.naming.maxLength.*integer/u,
+    )
+    expect(configure(30).maxSlugLength).toBe(16)
+  })
+
+  it('checks the exact remaining title in browser assertions, including retries', () => {
+    const matches = createVideoTitleMatcher('Pay now with card', 32)
+    const suffix = '_abcdef12_b2969d1f_retry3_run2_part1.mp4'
+    expect(matches(`pay_now${suffix}`)).toBe(true)
+    expect(matches(`pay_no${suffix}`)).toBe(false)
+    expect(matches(`pay_now_w${suffix}`)).toBe(false)
+    expect(matches(`pay_old${suffix}`)).toBe(false)
+    expect(matches('pay_now_abcdef12_b2969d1f_part1.mp4')).toBe(false)
+  })
+
+  it.each([16, 21, 22, 23, 32])(
+    'matches the service slug at a budget of %i',
+    (maxSlugLength) => {
+      const title = 'spec level recording spec'
+      const slug = buildTestSlugFromMetadata(
+        {
+          retryToken: '',
+          fileToken: 'checkout',
+          testNameToken: title,
+          hashInput: 'h2',
+        },
+        {
+          maxSlugLength,
+          fileNameStyle: 'test',
+          fileNameOverflowStrategy: 'truncate',
+          sessionIdToken: 'abcdef123456',
+          sessionIdFullToken: 'abcdef123456',
+        },
+      )
+      expect(
+        createVideoTitleMatcher(title, maxSlugLength)(`${slug}_part1.webm`),
+      ).toBe(true)
+      expect(
+        createVideoTitleMatcher(title, maxSlugLength, true)(`${slug}_run2.mp4`),
+      ).toBe(true)
+    },
+  )
+
+  it('requires the title when it fits and rejects malformed or oversized overflow names', () => {
+    const title = 'Pay now'
+    const compact = 'abcdef123456_f998fe06_part1.webm'
+    expect(createVideoTitleMatcher(title, 23)(compact)).toBe(false)
+    expect(createVideoTitleMatcher(title, 16)(compact)).toBe(false)
+    const matches = createVideoTitleMatcher(title, 22)
+    expect(matches('abcdef_f998fe06_part1.webm')).toBe(false)
+    expect(matches('abcdef123456_xxxxxxxx_part1.webm')).toBe(false)
+    expect(matches('abcdef123456_f998fe06.webm')).toBe(false)
+    expect(matches('a_abcdef123456_f998fe06_part1.webm')).toBe(false)
   })
 
   it('opens every derived file of a long retried test title', async () => {

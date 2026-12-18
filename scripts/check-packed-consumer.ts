@@ -188,6 +188,24 @@ export const checkPackedConsumer = async (): Promise<void> => {
     assertPackageMetadata(metadata)
     await assertPackedFiles(installedRoot)
     runChecked(process.execPath, ['consumer.mjs'], consumerDir)
+    // Compile against the installed tarball, without installing optional peers.
+    await fs.copyFile(
+      path.join(repositoryRoot, 'tests', 'package-consumer', 'constructors.ts'),
+      path.join(consumerDir, 'constructors.ts'),
+    )
+    runChecked(
+      process.execPath,
+      [
+        path.join(repositoryRoot, 'node_modules', 'typescript', 'bin', 'tsc'),
+        '--noEmit',
+        '--strict',
+        '--skipLibCheck',
+        '--module',
+        'NodeNext',
+        'constructors.ts',
+      ],
+      consumerDir,
+    )
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true })
   }

@@ -1,4 +1,4 @@
-import type { Services } from '@wdio/types'
+import type { Reporters, Services } from '@wdio/types'
 import WdioPuppeteerVideoService, {
   type CaptureOptions,
   launcher,
@@ -19,6 +19,7 @@ const recording = {
   attempts: 'all',
   retain: 'failures',
   windowChanges: 'segment',
+  filters: { includeTags: ['@checkout'] as const },
 } satisfies RecordingOptions
 
 const capture = {
@@ -30,7 +31,11 @@ const options = {
   outputDir: 'videos',
   recording,
   capture,
-  processing: { format: 'webm', timing: 'after-test' },
+  processing: {
+    format: 'mp4',
+    timing: 'after-test',
+    transcode: { enabled: true, ffmpegArgs: ['-crf', '24'] as const },
+  },
   concurrency: {
     startMode: 'blocking',
     maxPostProcessesPerProcess: 1,
@@ -56,6 +61,14 @@ const reporterOptions = {
 } satisfies WdioPuppeteerVideoReporterOptions
 
 export const reporter = new WdioPuppeteerVideoReporter(reporterOptions)
+export const reporterClass: Reporters.ReporterClass = WdioPuppeteerVideoReporter
+export const reporterEntry = [
+  WdioPuppeteerVideoReporter,
+  reporterOptions,
+] satisfies Reporters.ReporterEntry
+
+// @ts-expect-error A misspelled report option should be rejected.
+new WdioPuppeteerVideoReporter({ reportFilename: 'misspelled.html' })
 
 export const acceptsManifest = (
   value: unknown,

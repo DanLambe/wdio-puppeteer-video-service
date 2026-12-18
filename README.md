@@ -75,8 +75,8 @@ integration:
 npm install --save-dev @wdio/allure-reporter@10
 ```
 
-Upgrading from 1.x? The options are unchanged, but recording now follows the
-tab a WebDriver BiDi test drives; see
+Upgrading from 1.x? For stricter option checks and how recording follows
+the tab a WebDriver BiDi test drives, see
 [Migrating from 1.x to 2.0](./MIGRATION.md#migrating-from-1x-to-20). From 0.8,
 see [Migrating from 0.8 to 1.0](#migrating-from-08-to-10) first.
 
@@ -200,7 +200,10 @@ If needed, install it with `npm install --global corepack@0.37.0`.
 
 Top-level options:
 
-- `outputDir` (default `'videos'`): generated artifact directory.
+- `outputDir` (default `'videos'`) sets the artifact directory. The service
+  and reporter trim surrounding whitespace. The service checks each directory
+  name against a limit of 255 UTF-16 code units on Windows or 255 UTF-8 bytes
+  on other platforms.
 - `profile` (`'default' | 'parallel' | 'ci'`, default `'default'`): grouped preset. Explicit values always win.
 - `logLevel` (`'trace' | 'debug' | 'info' | 'warn' | 'error' | 'silent'`): inherits WDIO when omitted, with a `'warn'` fallback.
 - `failurePolicy` (`'warn' | 'error'`, default `'warn'`): recording, post-processing, manifest, report, and integration failures warn or throw only after applicable cleanup finishes and recoverable source media is preserved.
@@ -228,7 +231,10 @@ Top-level options:
 `processing`:
 
 - `format` (`'webm' | 'mp4'`, default `'webm'`).
-- `mp4Mode` (`'auto' | 'direct' | 'transcode'`, default `'auto'`).
+- `mp4Mode` (`'auto' | 'direct' | 'transcode'`, default `'auto'`). For WebM,
+  leave this at `'auto'` and keep `transcode.enabled` off. For MP4, `'auto'`
+  probes for direct support unless `transcode.enabled: true` forces a transcode.
+  `'transcode'` always transcodes. `'direct'` rejects `transcode.enabled: true`.
 - `timing` (`'after-test' | 'after-worker'`, default `'after-test'`; `'after-worker'` on the `ci` profile). The Allure integration requires `'after-test'`, so `profile: 'ci'` plus `integrations.allure` is rejected at startup unless `timing` is set back.
 - `ffmpeg.path` and `ffmpeg.timeoutMs` (default `0`, which disables the processing timeout). Retained-video metadata inspection is always bounded to 5 seconds, or this timeout when it is shorter and positive.
 - `transcode.enabled` (default `false`), `deleteOriginal` (default `true`), and optional `ffmpegArgs`. Transcoding defaults to `-preset veryfast -crf 23` in every profile. The `ci` profile adds `-crf 28` for smaller artifacts and `-threads 1` so concurrent transcodes do not each claim every core. `ffmpegArgs` is appended last, so anything set there wins.
@@ -281,13 +287,17 @@ timeout. Directory-creation failures fail immediately with the path and cause.
 `artifacts.naming`:
 
 - `style` (`'test' | 'test-full' | 'session' | 'session-full'`, default `'test'`).
-- `maxLength` (default `180` on Windows and `255` elsewhere). The service also
-  writes files whose names add up to 76 characters to a segment's name, such as
-  the temporary file a transcode or merge writes before publishing, and every
-  one of them must fit the file system's 255-character limit. So the test's
-  part of a name is at most 179 characters whatever `maxLength` allows, and a
-  longer title is shortened as `overflow` says.
-- `overflow` (`'truncate' | 'session'`, default `'truncate'`).
+- `maxLength` limits the ordinary segment filename, including its part number
+  and extension. The minimum is `30` and the default is `180` on Windows and
+  `255` elsewhere. The service caps the shared part of the name at 179
+  characters so collision suffixes and temporary files fit in 255 characters.
+  On Windows it may shorten names further to keep full paths within 259
+  characters, including nested spool paths for deferred and automatic encoding.
+  If even compact names exceed this target, use a shorter `outputDir` on
+  systems without long path support.
+- `overflow` (`'truncate' | 'session'`, default `'truncate'`). When the sanitized
+  title would exceed the available space, `'truncate'` shortens it and
+  `'session'` drops the title in favor of the session token and test hash.
 
 `integrations.allure`:
 
@@ -949,7 +959,8 @@ cross-origin frames, dialogs, viewport changes, tabs, and target closure.
 - `npm run test:coverage`: runs the deterministic unit/integration suite with
   96% statements and lines, 95% functions, and a 93% branch gate.
 - `npm run package:check`: validates the compiled tarball with publint, Are the Types Wrong, and a peer-free ESM consumer install.
-- `npm run release:check`: combines lint, typecheck, coverage, package, and validated CycloneDX SBOM gates.
+- `npm run test:integration:spool-recovery` verifies that orphaned recordings can be recovered with FFmpeg.
+- `npm run release:check` runs lint, type checks, coverage, recorder, spool recovery, report and pipeline integration tests, package checks and CycloneDX SBOM validation.
 
 Every generated artifact is decoded with FFmpeg and checked for container,
 codec, dimensions, duration, frame count, and corruption. CI fails when FFmpeg

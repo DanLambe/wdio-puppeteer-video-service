@@ -1,7 +1,7 @@
 import type { Frameworks } from '@wdio/types'
 import { describe, expect, it, vi } from 'vitest'
 import type { WorkerRecordingCoordinatorPort } from '../../src/service/worker-recording-coordinator.js'
-import WdioPuppeteerVideoService from '../../src/service.js'
+import { WdioPuppeteerVideoWorkerRuntime } from '../../src/service/worker-runtime.js'
 
 const createCoordinator = (): WorkerRecordingCoordinatorPort => ({
   framework: 'mocha',
@@ -16,7 +16,7 @@ const createCoordinator = (): WorkerRecordingCoordinatorPort => ({
 })
 
 const createService = (coordinator: WorkerRecordingCoordinatorPort) =>
-  new WdioPuppeteerVideoService({}, undefined, undefined, {
+  new WdioPuppeteerVideoWorkerRuntime({}, undefined, undefined, {
     createRecordingCoordinator: () => coordinator,
   })
 
@@ -96,7 +96,7 @@ describe('worker service recording coordinator adapter', () => {
       capabilities: { browserName: 'firefox' },
       isMultiRemote: false,
       sessionId: 'firefox-session',
-    } as unknown as Parameters<WdioPuppeteerVideoService['before']>[2]
+    } as unknown as Parameters<WdioPuppeteerVideoWorkerRuntime['before']>[2]
 
     await service.before({ browserName: 'firefox' }, specs, browser)
 

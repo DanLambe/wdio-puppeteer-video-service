@@ -1,4 +1,9 @@
-import type { WdioPuppeteerVideoServiceOptions } from '../types.js'
+import type {
+  CaptureCrop,
+  CaptureViewport,
+  WdioPuppeteerVideoServiceOptions,
+} from '../types.js'
+import { MIN_FILENAME_LENGTH } from './constants.js'
 
 const ROOT_OPTIONS = [
   'outputDir',
@@ -153,7 +158,7 @@ const validateCapture = (value: unknown): void => {
     'connectionTimeoutMs',
     'encoding',
   ])
-  validateCaptureViewport(capture.viewport)
+  const viewport = validateCaptureViewport(capture.viewport)
   assertOptionalInteger(capture.fps, 'capture.fps', 1)
   assertOptionalInteger(capture.quality, 'capture.quality', 0, 63)
   // Chrome rejects a zero or negative cap, and an odd cap would force the
@@ -162,8 +167,18 @@ const validateCapture = (value: unknown): void => {
   assertOptionalEvenInteger(capture.maxHeight, 'capture.maxHeight')
   assertOptionalPositiveNumber(capture.scale, 'capture.scale')
   assertOptionalPositiveNumber(capture.speed, 'capture.speed')
-  validateCaptureCrop(capture.crop)
+  const crop = validateCaptureCrop(capture.crop)
   assertCropWithoutCaptureBounds(capture)
+  if (
+    crop &&
+    viewport &&
+    (crop.x + crop.width > viewport.width ||
+      crop.y + crop.height > viewport.height)
+  ) {
+    throw new TypeError(
+      '[WdioPuppeteerVideoService] Configuration option "capture.crop" must fit within "capture.viewport" in CSS pixels before scaling.',
+    )
+  }
   assertOptionalBoolean(capture.framePriming, 'capture.framePriming')
   assertOptionalInteger(
     capture.connectionTimeoutMs,
@@ -193,7 +208,7 @@ const assertCropWithoutCaptureBounds = (capture: OptionRecord): void => {
   const bound =
     capture.maxWidth !== undefined ? 'capture.maxWidth' : 'capture.maxHeight'
   throw new TypeError(
-    `Configuration option "capture.crop" cannot be combined with "${bound}". A capture bound is applied by Chrome against the viewport of each frame, so a crop rectangle cannot stay on the requested region. Use "capture.scale" to resize a cropped recording, or remove the crop.`,
+    `[WdioPuppeteerVideoService] Configuration option "capture.crop" cannot be combined with "${bound}". A capture bound is applied by Chrome against the viewport of each frame, so a crop rectangle cannot stay on the requested region. Use "capture.scale" to resize a cropped recording, or remove the crop.`,
   )
 }
 
@@ -201,31 +216,37 @@ const assertOptionalEvenInteger = (value: unknown, name: string): void => {
   assertOptionalInteger(value, name, 2)
   if (typeof value === 'number' && value % 2 !== 0) {
     throw new TypeError(
-      `Configuration option "${name}" must be an even number of pixels.`,
+      `[WdioPuppeteerVideoService] Configuration option "${name}" must be an even number of pixels.`,
     )
   }
 }
 
-const validateCaptureViewport = (value: unknown): void => {
+const validateCaptureViewport = (
+  value: unknown,
+): CaptureViewport | undefined => {
   if (value === undefined || value === 'current') {
-    return
+    return undefined
   }
   const viewport = requireOptionObject(value, 'capture.viewport')
   assertKnownOptions(viewport, 'capture.viewport', ['width', 'height'])
-  assertRequiredInteger(viewport.width, 'capture.viewport.width', 1)
-  assertRequiredInteger(viewport.height, 'capture.viewport.height', 1)
+  const { width, height } = viewport
+  assertRequiredInteger(width, 'capture.viewport.width', 1)
+  assertRequiredInteger(height, 'capture.viewport.height', 1)
+  return { width, height }
 }
 
-const validateCaptureCrop = (value: unknown): void => {
+const validateCaptureCrop = (value: unknown): CaptureCrop | undefined => {
   const crop = readOptionalOptionObject(value, 'capture.crop')
   if (!crop) {
     return
   }
   assertKnownOptions(crop, 'capture.crop', ['x', 'y', 'width', 'height'])
-  assertRequiredInteger(crop.x, 'capture.crop.x', 0)
-  assertRequiredInteger(crop.y, 'capture.crop.y', 0)
-  assertRequiredInteger(crop.width, 'capture.crop.width', 1)
-  assertRequiredInteger(crop.height, 'capture.crop.height', 1)
+  const { x, y, width, height } = crop
+  assertRequiredInteger(x, 'capture.crop.x', 0)
+  assertRequiredInteger(y, 'capture.crop.y', 0)
+  assertRequiredInteger(width, 'capture.crop.width', 1)
+  assertRequiredInteger(height, 'capture.crop.height', 1)
+  return { x, y, width, height }
 }
 
 const validateProcessing = (value: unknown): void => {
@@ -253,8 +274,24 @@ const validateProcessing = (value: unknown): void => {
     'after-worker',
   ])
   validateFfmpeg(processing.ffmpeg)
-  validateTranscode(processing.transcode)
+  const transcode = validateTranscode(processing.transcode)
   validateMerge(processing.merge)
+  if (processing.format !== 'mp4') {
+    if (transcode?.enabled === true) {
+      throw new TypeError(
+        '[WdioPuppeteerVideoService] processing.transcode.enabled requires processing.format to be "mp4".',
+      )
+    }
+    if (processing.mp4Mode === 'direct' || processing.mp4Mode === 'transcode') {
+      throw new TypeError(
+        '[WdioPuppeteerVideoService] Explicit processing.mp4Mode strategies require processing.format to be "mp4". Use "auto" or omit mp4Mode for WebM.',
+      )
+    }
+  } else if (processing.mp4Mode === 'direct' && transcode?.enabled === true) {
+    throw new TypeError(
+      '[WdioPuppeteerVideoService] processing.mp4Mode "direct" cannot be combined with processing.transcode.enabled. Disable transcoding or use "auto" or "transcode".',
+    )
+  }
 }
 
 const validateFfmpeg = (value: unknown): void => {
@@ -268,7 +305,7 @@ const validateFfmpeg = (value: unknown): void => {
   assertOptionalInteger(ffmpeg.timeoutMs, 'processing.ffmpeg.timeoutMs', 0)
 }
 
-const validateTranscode = (value: unknown): void => {
+const validateTranscode = (value: unknown): OptionRecord | undefined => {
   const transcode = readOptionalOptionObject(value, 'processing.transcode')
   if (!transcode) {
     return
@@ -288,6 +325,7 @@ const validateTranscode = (value: unknown): void => {
     transcode.ffmpegArgs,
     'processing.transcode.ffmpegArgs',
   )
+  return transcode
 }
 
 const validateMerge = (value: unknown): void => {
@@ -383,7 +421,11 @@ const validateArtifacts = (value: unknown): void => {
     'session',
     'session-full',
   ])
-  assertOptionalInteger(naming.maxLength, 'artifacts.naming.maxLength', 1)
+  assertOptionalInteger(
+    naming.maxLength,
+    'artifacts.naming.maxLength',
+    MIN_FILENAME_LENGTH,
+  )
   assertOptionalEnum(naming.overflow, 'artifacts.naming.overflow', [
     'truncate',
     'session',
@@ -427,12 +469,14 @@ const validateIntegrationCompatibility = (root: OptionRecord): void => {
   }
 
   const processing = root.processing as OptionRecord | undefined
-  const profile = root.profile ?? 'default'
-  const timing =
-    processing?.timing ?? (profile === 'ci' ? 'after-worker' : 'after-test')
-  if (timing !== 'after-test') {
+  const usesCiDefault =
+    root.profile === 'ci' && processing?.timing === undefined
+  if (usesCiDefault || processing?.timing === 'after-worker') {
+    const hint = usesCiDefault
+      ? ' The "ci" profile defaults to "after-worker". Set processing.timing explicitly to "after-test".'
+      : ''
     throw new TypeError(
-      '[WdioPuppeteerVideoService] integrations.allure requires processing.timing to be "after-test" so final media exists while the Allure test is active.',
+      `[WdioPuppeteerVideoService] integrations.allure requires processing.timing to be "after-test" so final media exists while the Allure test is active.${hint}`,
     )
   }
 }
@@ -550,11 +594,11 @@ const assertOptionalInteger = (
   }
 }
 
-const assertRequiredInteger = (
+function assertRequiredInteger(
   value: unknown,
   path: string,
   minimum: number,
-): void => {
+): asserts value is number {
   if (value === undefined) {
     throw new TypeError(
       `[WdioPuppeteerVideoService] Configuration option "${path}" is required.`,

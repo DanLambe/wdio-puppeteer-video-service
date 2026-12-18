@@ -29,7 +29,25 @@ Until `2.0.0` is stable, install a release candidate with
 `wdio-puppeteer-video-service@^2.0.0-rc.0` instead of `@2`; see
 [Installation](./README.md#installation).
 
-The service's options are unchanged, so a 1.x configuration works as it is.
+## Check your configuration before upgrading
+
+- For WebM, omit `processing.mp4Mode` or use `'auto'` and leave
+  `processing.transcode.enabled` off. To transcode to MP4, set
+  `processing.format: 'mp4'` and `processing.mp4Mode: 'transcode'`.
+  If you already enable transcoding, `'auto'` also works. Combining
+  `'direct'` with enabled transcoding now raises a configuration error.
+- An explicit `capture.viewport` must contain the whole `capture.crop`
+  rectangle in CSS pixels before scaling. With `'current'` the recorder
+  checks the browser's actual viewport when capture starts.
+- Set `artifacts.naming.maxLength` to at least 30. If you parse filenames,
+  account for shorter Windows names and the session fallback for long titles
+  with `overflow: 'session'`. Use manifest paths to locate recordings.
+- Omit the reporter's `outputDir` for the default or give it a nonblank
+  string. The reporter now trims surrounding whitespace just like the service.
+  TypeScript also flags misspelled reporter options.
+- Register the service by package name as usual. If you construct the worker
+  or launcher directly in tests, pass only options, capabilities and config.
+  The internal dependency overrides are no longer public constructor arguments.
 
 ## What changes in WebDriver BiDi sessions
 

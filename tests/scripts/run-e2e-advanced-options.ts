@@ -124,6 +124,16 @@ const assertFailureBurstEntries = async (resultsDir: string): Promise<void> => {
       `[e2e:advanced] failure-burst mode expected three entries, got ${entries.length.toString()}`,
     )
   }
+  assert.deepEqual(
+    new Set(entries.map((entry) => entry.test?.name)),
+    new Set(
+      ['A', 'B', 'C'].map(
+        (worker) =>
+          `should keep every part when worker ${worker} fails with the others`,
+      ),
+    ),
+    'Expected a retained recording for each failing worker',
+  )
   for (const entry of entries) {
     const parts = entry.capture.segments.map(
       (segment) => /_part(\d+)\.webm$/u.exec(segment.path)?.[1],

@@ -71,6 +71,6 @@ export const createLauncherRegistrationError = (
       ? 'The WDIO launcher context is missing.'
       : 'The WDIO launcher context is malformed or from an unsupported version.'
   return new TypeError(
-    `[WdioPuppeteerVideoService] ${problem} Register the service by package name so WebdriverIO can load its named launcher export: services: [['puppeteer-video', options]]. Direct class registration such as services: [[WdioPuppeteerVideoService, options]] is not supported in 1.0.`,
+    `[WdioPuppeteerVideoService] ${problem} Register the service by package name so WebdriverIO can load its named launcher export: services: [['puppeteer-video', options]]. Direct class registration such as services: [[WdioPuppeteerVideoService, options]] is unsupported.`,
   )
 }

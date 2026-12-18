@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { emptyDir } from 'fs-extra'
 import WdioPuppeteerVideoReporter from '../src/reporter.js'
+import { computeMaxSlugLength } from '../src/service/normalization.js'
 import {
   assertNoSpoolsLeft,
   readCaptureEncoding,
@@ -166,6 +167,10 @@ export const config: WebdriverIO.Config = {
     await assertVideoArtifacts({
       resultsDir,
       expectedTitles: expectedTestTitles,
+      maxSlugLength: computeMaxSlugLength({
+        outputDir: resultsDir,
+        captureEncoding,
+      }),
       expectVideos,
       mergeSegmentsEnabled,
       segmentPartsKept: keepMergedSegments,

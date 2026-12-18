@@ -20,6 +20,7 @@ import {
   type ReporterTestStatus,
   type WdioPuppeteerVideoReporterOptions,
 } from './reporter/types.js'
+import { DEFAULT_OUTPUT_DIR } from './service/constants.js'
 import {
   normalizeManifestPath,
   readManifestRunContext,
@@ -68,13 +69,21 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
   private _flushComplete = true
 
   constructor(options: WdioPuppeteerVideoReporterOptions = {}) {
+    const { outputDir: rawDir, ...reporterOptions } = options
+    const outputDir = typeof rawDir === 'string' ? rawDir.trim() : undefined
+    if (rawDir !== undefined && !outputDir) {
+      throw new TypeError(
+        '[WdioPuppeteerVideoReporter] outputDir must be a non-empty string.',
+      )
+    }
     super({
-      ...options,
+      ...reporterOptions,
+      ...(outputDir ? { outputDir } : {}),
       stdout: true,
       writeStream: options.writeStream ?? stderrWriteStream,
     })
     this._reportFileName = normalizeReportFileName(options.reportFileName)
-    this._outputDir = path.resolve(options.outputDir ?? 'videos')
+    this._outputDir = path.resolve(outputDir ?? DEFAULT_OUTPUT_DIR)
   }
 
   override get isSynchronised(): boolean {

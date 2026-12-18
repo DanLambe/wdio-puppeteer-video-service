@@ -82,7 +82,13 @@ export const FFMPEG_TERMINATION_HELPER_TIMEOUT_MS = 500
 export const WINDOWS_DEFAULT_MAX_FILENAME_LENGTH = 180
 export const DEFAULT_MAX_FILENAME_LENGTH = 255
 export const WINDOWS_MAX_PATH_LENGTH = 259
-export const SEGMENT_SUFFIX_MAX_LENGTH: number = '_part9999.webm'.length
+const MAX_PART_SUFFIX = '_part9999'
+const UUID_EXAMPLE = '00000000-0000-0000-0000-000000000000'
+export const SEGMENT_SUFFIX_MAX_LENGTH: number = `${MAX_PART_SUFFIX}.webm`
+  .length
+export const MIN_SLUG_LENGTH = 16
+export const MIN_FILENAME_LENGTH: number =
+  MIN_SLUG_LENGTH + SEGMENT_SUFFIX_MAX_LENGTH
 // One path component: 255 bytes on ext4, APFS and overlayfs, 255 UTF-16 units
 // on NTFS. Slugs are ASCII, so a name's length is its size in either.
 export const FILE_NAME_COMPONENT_MAX_LENGTH = 255
@@ -92,9 +98,7 @@ export const FILE_NAME_COMPONENT_MAX_LENGTH = 255
 // `.<slug>_run1000_part9999.wdio-<pid>-<uuid>.webm`. Reservations, frames
 // files, spools and merge lists are shorter.
 export const DERIVED_NAME_SUFFIX_MAX_LENGTH: number =
-  '._run1000_part9999.wdio-4294967295-00000000-0000-0000-0000-000000000000.webm'
-    .length
-export const MIN_SAFE_FILENAME_LENGTH = 40
+  `._run1000${MAX_PART_SUFFIX}.wdio-4294967295-${UUID_EXAMPLE}.webm`.length
 export const MP4_DIRECT_PROBE_TIMEOUT_MS = 5_000
 export const GLOBAL_RECORDING_SLOT_POLL_MS = 100
 export const GLOBAL_RECORDING_SLOT_TIMEOUT_MS = 120_000
@@ -107,6 +111,10 @@ export const GLOBAL_RECORDING_SLOT_DIR_NAME = '.wdio-video-global-slots'
 // Under `outputDir`, one subdirectory per WDIO run holds deferred segments'
 // frames until each is encoded or discarded.
 export const SPOOL_DIR_NAME = '.wdio-video-spool'
+// Relative to outputDir, including the run directory and per-segment UUID.
+export const SPOOL_PATH_OVERHEAD: number =
+  `${SPOOL_DIR_NAME}/${UUID_EXAMPLE}/${MAX_PART_SUFFIX}.${UUID_EXAMPLE}.mkv`
+    .length
 export const DEFAULT_OUTPUT_DIR = 'videos'
 export const SERVICE_LOG_PREFIX = '[WdioPuppeteerVideoService]'
 

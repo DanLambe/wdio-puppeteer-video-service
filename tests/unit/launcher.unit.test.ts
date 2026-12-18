@@ -13,6 +13,7 @@ import {
   inspectLauncherWorkerContext,
   LAUNCHER_WORKER_CONFIG_KEY,
 } from '../../src/service/launcher-context.js'
+import { LauncherRuntime } from '../../src/service/launcher-runtime.js'
 import {
   aggregateManifestRun,
   assignManifestWorkerContext,
@@ -25,6 +26,7 @@ import {
 } from '../../src/service/matroska-writer.js'
 import { recoverOrphanedSpools } from '../../src/service/spool-recovery.js'
 import type { WorkerRecordingCoordinatorPort } from '../../src/service/worker-recording-coordinator.js'
+import { WdioPuppeteerVideoWorkerRuntime } from '../../src/service/worker-runtime.js'
 import WdioPuppeteerVideoService from '../../src/service.js'
 import { spoolName } from '../utils/spool-fixtures.js'
 
@@ -66,14 +68,13 @@ describe('WdioPuppeteerVideoLauncher', () => {
           ? { generateVideoReportForRun: fail }
           : {}),
       }
-      const launcher = new WdioPuppeteerVideoLauncher(
+      const launcher = new LauncherRuntime(
         {
           outputDir,
           concurrency: { lockDir },
           logLevel: 'silent',
           failurePolicy: failurePhase === 'initialization' ? 'warn' : 'error',
         },
-        undefined,
         undefined,
         overrides,
       )
@@ -117,9 +118,8 @@ describe('WdioPuppeteerVideoLauncher', () => {
     const outputDir = await createTempDir()
     const failure = new Error('aggregation failed')
     const writeLog = vi.fn()
-    const launcher = new WdioPuppeteerVideoLauncher(
+    const launcher = new LauncherRuntime(
       { outputDir, failurePolicy: 'error' },
-      undefined,
       undefined,
       {
         aggregateManifestRun: async () => {
@@ -155,9 +155,8 @@ describe('WdioPuppeteerVideoLauncher', () => {
       options: { failurePolicy?: 'error' | 'warn' } = {},
     ) => {
       const writeLog = vi.fn()
-      const launcher = new WdioPuppeteerVideoLauncher(
+      const launcher = new LauncherRuntime(
         { outputDir, ...options },
-        undefined,
         undefined,
         { uuid: () => 'current-run', writeLog, ...overrides },
       )
@@ -500,7 +499,7 @@ describe('WdioPuppeteerVideoLauncher', () => {
       finalizeSpecRecording: vi.fn(async () => {}),
       resetWorkerState: vi.fn(),
     }
-    const worker = new WdioPuppeteerVideoService(
+    const worker = new WdioPuppeteerVideoWorkerRuntime(
       { outputDir, recording: { attempts: 'all', retain: 'retries' } },
       capabilities,
       retryWorkerArgs,
@@ -765,9 +764,8 @@ describe('reporter fragments after the report', () => {
     overrides: LauncherCompositionOverrides = {},
   ) => {
     const writeLog = vi.fn()
-    const launcher = new WdioPuppeteerVideoLauncher(
+    const launcher = new LauncherRuntime(
       { outputDir, logLevel: 'warn' },
-      undefined,
       undefined,
       { uuid: () => 'current-run', writeLog, ...overrides },
     )

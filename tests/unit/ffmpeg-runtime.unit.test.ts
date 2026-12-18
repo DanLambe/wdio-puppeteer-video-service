@@ -498,7 +498,7 @@ describe('FfmpegRuntime', () => {
     const harness = createHarness({
       processing: {
         format: 'mp4',
-        mp4Mode: 'direct',
+        mp4Mode: 'auto',
         transcode: { enabled: true },
       },
     })

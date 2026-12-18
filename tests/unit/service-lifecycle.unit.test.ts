@@ -3,7 +3,7 @@ import type {
   RecordingCoordinatorFactory,
   WorkerRecordingCoordinatorPort,
 } from '../../src/service/worker-recording-coordinator.js'
-import WdioPuppeteerVideoService from '../../src/service.js'
+import { WdioPuppeteerVideoWorkerRuntime } from '../../src/service/worker-runtime.js'
 
 const createCoordinator = (
   resetWorkerState: () => void,
@@ -21,8 +21,8 @@ const createCoordinator = (
 
 const createService = (
   createRecordingCoordinator: RecordingCoordinatorFactory,
-): WdioPuppeteerVideoService => {
-  return new WdioPuppeteerVideoService(
+): WdioPuppeteerVideoWorkerRuntime => {
+  return new WdioPuppeteerVideoWorkerRuntime(
     { failurePolicy: 'error', logLevel: 'silent' },
     undefined,
     undefined,

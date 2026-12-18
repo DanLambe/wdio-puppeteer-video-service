@@ -1,14 +1,20 @@
 import path from 'node:path'
 import type {
+  CaptureEncoding,
   ProcessingMergeOptions,
   ProcessingTranscodeOptions,
 } from '../types.js'
 import {
+  DEFAULT_CAPTURE_ENCODING,
   DEFAULT_MAX_FILENAME_LENGTH,
+  DEFAULT_OUTPUT_DIR,
   DERIVED_NAME_SUFFIX_MAX_LENGTH,
   FILE_NAME_COMPONENT_MAX_LENGTH,
-  MIN_SAFE_FILENAME_LENGTH,
+  MIN_FILENAME_LENGTH,
+  MIN_SLUG_LENGTH,
   SEGMENT_SUFFIX_MAX_LENGTH,
+  SERVICE_LOG_PREFIX,
+  SPOOL_PATH_OVERHEAD,
   WINDOWS_DEFAULT_MAX_FILENAME_LENGTH,
   WINDOWS_MAX_PATH_LENGTH,
 } from './constants.js'
@@ -20,7 +26,7 @@ import {
 export const normalizeOutputDir = (outputDir: string | undefined): string => {
   const trimmed = outputDir?.trim()
   if (!trimmed) {
-    return 'videos'
+    return DEFAULT_OUTPUT_DIR
   }
   return trimmed
 }
@@ -90,7 +96,7 @@ export const normalizeMergeOptions = (
 }
 
 export const normalizePatternList = (
-  patterns: string[] | undefined,
+  patterns: readonly string[] | undefined,
 ): string[] => {
   if (!Array.isArray(patterns) || patterns.length === 0) {
     return []
@@ -143,6 +149,7 @@ export const describeError = (error: unknown): string => {
 interface FilenamePathOptions {
   maxFileNameLength?: number
   outputDir?: string
+  captureEncoding?: CaptureEncoding | undefined
 }
 
 export const getEffectiveMaxFilenameLength = (
@@ -153,21 +160,45 @@ export const getEffectiveMaxFilenameLength = (
     platform === 'win32'
       ? WINDOWS_DEFAULT_MAX_FILENAME_LENGTH
       : DEFAULT_MAX_FILENAME_LENGTH
-  const configuredMax = options.maxFileNameLength
-    ? Math.floor(options.maxFileNameLength)
+  const requested = options.maxFileNameLength ?? platformDefault
+  const configuredMax = Number.isFinite(requested)
+    ? Math.max(MIN_FILENAME_LENGTH, Math.floor(requested))
     : platformDefault
 
-  let effectiveMax = configuredMax
-  if (platform === 'win32') {
-    const absoluteOutputDir = path.resolve(options.outputDir || 'videos')
-    const remainingPathBudget =
-      WINDOWS_MAX_PATH_LENGTH - absoluteOutputDir.length - 1
-    if (remainingPathBudget > 0) {
-      effectiveMax = Math.min(effectiveMax, remainingPathBudget)
-    }
+  const windows = platform === 'win32'
+  const paths = windows ? path.win32 : path.posix
+  const directory = paths.resolve(normalizeOutputDir(options.outputDir))
+  const tooLong = directory
+    .split(paths.sep)
+    .some(
+      (part) =>
+        (windows ? part.length : Buffer.byteLength(part, 'utf8')) >
+        FILE_NAME_COMPONENT_MAX_LENGTH,
+    )
+  if (tooLong) {
+    const unit = windows ? 'UTF-16 code units' : 'bytes in UTF-8'
+    throw new TypeError(
+      `${SERVICE_LOG_PREFIX} An outputDir component exceeds ${FILE_NAME_COMPONENT_MAX_LENGTH} ${unit}. Choose a shorter directory name.`,
+    )
+  }
+  if (!windows) {
+    return configuredMax
   }
 
-  return Math.max(MIN_SAFE_FILENAME_LENGTH, effectiveMax)
+  // The widest collision temporary also covers the reservation and frames file.
+  // A deferred spool lives two directories deeper. Keep compact names when
+  // only a long-path-aware Windows installation can accommodate the result.
+  const encoding = options.captureEncoding ?? DEFAULT_CAPTURE_ENCODING
+  const overhead =
+    encoding === 'live'
+      ? DERIVED_NAME_SUFFIX_MAX_LENGTH
+      : Math.max(DERIVED_NAME_SUFFIX_MAX_LENGTH, SPOOL_PATH_OVERHEAD)
+  const prefix = path.win32.join(directory, path.win32.sep)
+  const remaining = WINDOWS_MAX_PATH_LENGTH - prefix.length - overhead
+  return Math.min(
+    configuredMax,
+    Math.max(MIN_SLUG_LENGTH, remaining) + SEGMENT_SUFFIX_MAX_LENGTH,
+  )
 }
 
 export const computeMaxSlugLength = (
@@ -180,12 +211,9 @@ export const computeMaxSlugLength = (
   )
   // The segment fits the configured length, and every name derived from it,
   // such as an atomic temporary, still fits one path component.
-  return Math.max(
-    16,
-    Math.min(
-      effectiveMaxFilenameLength - SEGMENT_SUFFIX_MAX_LENGTH,
-      FILE_NAME_COMPONENT_MAX_LENGTH - DERIVED_NAME_SUFFIX_MAX_LENGTH,
-    ),
+  return Math.min(
+    effectiveMaxFilenameLength - SEGMENT_SUFFIX_MAX_LENGTH,
+    FILE_NAME_COMPONENT_MAX_LENGTH - DERIVED_NAME_SUFFIX_MAX_LENGTH,
   )
 }
 
