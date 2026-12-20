@@ -7,9 +7,14 @@ import {
   type VideoManifestV1,
   validateVideoManifest,
 } from '../manifest.js'
-import { nodeProcess, systemClock } from './boundaries.js'
+import {
+  nodeProcess,
+  readPlainFileSnapshot,
+  systemClock,
+} from './boundaries.js'
 import type { ManifestRunContext } from './manifest-context.js'
 import {
+  checkManifestDirectories,
   getManifestRunDirectory,
   MANIFEST_WORK_DIRECTORY,
 } from './manifest-journal.js'
@@ -31,7 +36,8 @@ export const persistManifestRun = async (
   run: ManifestRunV1,
   generatedAt: string,
 ): Promise<VideoManifestV1> => {
-  const release = await acquireManifestLock(context.outputDir)
+  await checkManifestDirectories(context)
+  const lease = await acquireManifestLock(context.outputDir)
   let temporaryPath: string | undefined
   try {
     const manifestPath = path.join(context.outputDir, MANIFEST_FILE_NAME)
@@ -54,6 +60,11 @@ export const persistManifestRun = async (
       `${JSON.stringify(manifest, undefined, 2)}\n`,
       'utf8',
     )
+    if (!(await lease.isOwner())) {
+      throw new Error(
+        'Lost manifest lock ownership before publication. Retained the previous manifest and journals.',
+      )
+    }
     await fs.rename(temporaryPath, manifestPath)
     temporaryPath = undefined
     await cleanupManifestRun(context)
@@ -62,13 +73,14 @@ export const persistManifestRun = async (
     if (temporaryPath) {
       await fs.unlink(temporaryPath).catch(ignoreFileError)
     }
-    await release()
+    await lease.release()
   }
 }
 
 const cleanupManifestRun = async (
   context: ManifestRunContext,
 ): Promise<void> => {
+  await checkManifestDirectories(context)
   await fs.rm(getManifestRunDirectory(context), {
     recursive: true,
     force: true,
@@ -81,9 +93,8 @@ const cleanupManifestRun = async (
 const readExistingManifest = async (
   manifestPath: string,
 ): Promise<VideoManifestV1> => {
-  const value = await fs
-    .readFile(manifestPath, 'utf8')
-    .then((content) => JSON.parse(content) as unknown)
+  const value = await readPlainFileSnapshot(manifestPath)
+    .then(({ contents }) => JSON.parse(contents) as unknown)
     .catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') {
         return undefined
@@ -108,7 +119,7 @@ const readExistingManifest = async (
 
 const acquireManifestLock = async (
   outputDir: string,
-): Promise<() => Promise<void>> => {
+): Promise<OwnedFileLease> => {
   await fs.mkdir(outputDir, { recursive: true })
   const lockPath = path.join(outputDir, MANIFEST_LOCK_FILE_NAME)
   const deadline = systemClock.now() + MANIFEST_LOCK_TIMEOUT_MS
@@ -132,10 +143,7 @@ const acquireManifestLock = async (
       transientFailure = error
     }
     if (lease) {
-      const acquired = lease
-      return async () => {
-        await acquired.release()
-      }
+      return lease
     }
     await systemClock.delay(MANIFEST_LOCK_POLL_MS)
   }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { readPlainFileSnapshot } from '../service/boundaries.js'
 import {
   arePlainDirectories,
   isDirectChildDirectory,
@@ -24,7 +25,6 @@ export const normalizeReportFileName = (value: unknown): string => {
     typeof value !== 'string' ||
     value.trim().length === 0 ||
     value !== value.trim() ||
-    path.basename(value) !== value ||
     path.extname(value).toLowerCase() !== '.html' ||
     containsInvalidFileNameCharacter(value)
   ) {
@@ -38,7 +38,7 @@ export const normalizeReportFileName = (value: unknown): string => {
 const containsInvalidFileNameCharacter = (value: string): boolean => {
   return [...value].some((character) => {
     const codePoint = character.codePointAt(0) ?? 0
-    return codePoint < 32 || '<>:"|?*'.includes(character)
+    return codePoint < 32 || '<>:"|?*/\\'.includes(character)
   })
 }
 
@@ -54,11 +54,22 @@ export const getReporterFragmentDirectory = (
   )
 }
 
+const checkReporterDirectory = (
+  outputDir: string,
+  directory: string,
+): Promise<boolean> =>
+  arePlainDirectories(
+    [outputDir, directory],
+    (unsafe) =>
+      `[WdioPuppeteerVideoService] Refusing to access reporter fragments in ${unsafe}`,
+  )
+
 export const writeReporterFragment = async (
   outputDir: string,
   fragment: ReporterFragmentV1,
 ): Promise<string> => {
   const fragmentDir = getReporterFragmentDirectory(outputDir, fragment.runId)
+  await checkReporterDirectory(outputDir, fragmentDir)
   await fs.mkdir(fragmentDir, { recursive: true })
   const fileName = `${sanitizeFileToken(fragment.cid)}-${process.pid.toString()}-${randomUUID()}.json`
   const fragmentPath = path.join(fragmentDir, fileName)
@@ -91,11 +102,7 @@ export const removeReporterFragments = async (
       '[WdioPuppeteerVideoService] Refusing to remove reporter fragments outside their work directory.',
     )
   }
-  const present = await arePlainDirectories(
-    [workDirectory, runDirectory],
-    (directory) =>
-      `[WdioPuppeteerVideoService] Refusing to remove ${directory}`,
-  )
+  const present = await checkReporterDirectory(outputDir, runDirectory)
   if (!present) {
     return
   }
@@ -111,23 +118,36 @@ export const readReporterFragments = async (
   invalidFiles: string[]
 }> => {
   const fragmentDir = getReporterFragmentDirectory(outputDir, runId)
-  const fileNames = await fs.readdir(fragmentDir).catch((error) => {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return []
-    }
-    throw error
-  })
+  if (!(await checkReporterDirectory(outputDir, fragmentDir))) {
+    return { fragments: [], invalidFiles: [] }
+  }
+  const files = await fs
+    .readdir(fragmentDir, { withFileTypes: true })
+    .catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return []
+      }
+      throw error
+    })
   const fragments: ReporterFragmentV1[] = []
   const invalidFiles: string[] = []
-  for (const fileName of fileNames.sort((left, right) =>
-    left.localeCompare(right),
+  for (const file of files.sort((left, right) =>
+    left.name.localeCompare(right.name),
   )) {
+    const fileName = file.name
     if (!fileName.endsWith('.json')) {
       continue
     }
+    if (!file.isFile()) {
+      throw new TypeError(
+        `Refusing to read reporter fragment ${fileName}: expected a plain file.`,
+      )
+    }
     // A read error can be transient. Let publication fail so the launcher
     // keeps this run's fragments for recovery.
-    const contents = await fs.readFile(path.join(fragmentDir, fileName), 'utf8')
+    const { contents } = await readPlainFileSnapshot(
+      path.join(fragmentDir, fileName),
+    )
     try {
       const parsed = JSON.parse(contents) as unknown
       if (!isReporterFragment(parsed, runId)) {

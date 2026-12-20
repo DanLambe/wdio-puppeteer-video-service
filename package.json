@@ -102,7 +102,7 @@
     "test:unit": "vitest run --exclude \"tests/integration/**\"",
     "test:integration:windows-process": "vitest run tests/integration/windows-process-tree.test.ts",
     "test:integration:screencast": "vitest run tests/integration/screencast-shutdown.test.ts tests/integration/screencast-startup.test.ts",
-    "test:integration:spool-recovery": "vitest run tests/integration/spool-recovery.test.ts",
+    "test:integration:spool-recovery": "vitest run tests/integration/spool-recovery.test.ts tests/integration/ffmpeg-outcome.test.ts",
     "test:integration:report": "vitest run tests/integration/report-generation.test.ts",
     "test:integration:timeline": "vitest run tests/integration/screencast-timeline.test.ts tests/integration/action-markers.test.ts",
     "test:integration:pipeline": "vitest run tests/integration/pipeline-host.test.ts",

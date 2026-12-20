@@ -22,7 +22,7 @@ import {
 import type { ServiceLogger } from './logging.js'
 import { STREAM_OPENING, type StreamOpeningElement } from './matroska-writer.js'
 import { describeError } from './normalization.js'
-import { parseSpoolFileName } from './spool-name.js'
+import { parseSpoolFileName, spoolHoldName } from './spool-name.js'
 
 // The stream header and the first cluster's opening are a few hundred bytes,
 // so the first block starts well inside this prefix however large its image.
@@ -235,6 +235,17 @@ export const recoverOrphanedSpools = async (
   const left: Array<{ path: string; reason: string }> = []
   const recovered: string[] = []
   for (const spool of spools) {
+    if (spool.holdMarker) {
+      const plannedPath = path.join(
+        options.outputDir,
+        `${spool.segmentName}.webm`,
+      )
+      left.push({
+        path: spool.path,
+        reason: `FFmpeg did not confirm close. Confirm it has stopped before converting with ${describeConversion(spool.path, plannedPath)}. Verify the converted video before removing the spool and its hold marker ${spool.holdMarker}`,
+      })
+      continue
+    }
     const outcome = await recoverSpool(dependencies, spool)
     if (outcome.kind === 'recovered') {
       recovered.push(outcome.framesPath)
@@ -274,13 +285,14 @@ const resolveRunDirectory = async (
   // Both the service's spool root and the run's directory must be the plain
   // directories the workers made: a link or junction could lead anywhere.
   const present = await arePlainDirectories(
-    [root, runDirectory],
+    [path.dirname(root), runDirectory],
     (directory) => `${LOG_PREFIX} Refusing to recover ${directory}`,
   )
   return present ? runDirectory : undefined
 }
 
 interface SpoolFile {
+  readonly holdMarker?: string
   readonly path: string
   /** `<slug>_part<N>`, from the spool's name. */
   readonly segmentName: string
@@ -290,6 +302,11 @@ interface SpoolFile {
 // spools, are spools. Every other file is left as it is.
 const listSpools = async (runDirectory: string): Promise<SpoolFile[]> => {
   const entries = await fs.readdir(runDirectory, { withFileTypes: true })
+  const markers = new Set(
+    entries
+      .filter((entry) => entry.name.startsWith('.hold-'))
+      .map((entry) => entry.name),
+  )
   const names = entries
     .filter((entry) => entry.isFile())
     .map((entry) => entry.name)
@@ -298,7 +315,11 @@ const listSpools = async (runDirectory: string): Promise<SpoolFile[]> => {
   for (const name of names) {
     const parsed = parseSpoolFileName(name)
     if (parsed !== undefined) {
+      const marker = spoolHoldName(name)
       spools.push({
+        ...(marker && markers.has(marker)
+          ? { holdMarker: path.join(runDirectory, marker) }
+          : {}),
         path: path.join(runDirectory, name),
         segmentName: parsed.segmentName,
       })
@@ -342,16 +363,18 @@ const recoverSpool = async (
       `${LOG_PREFIX} Keeping ${spoolPath} as a frames file: its structure is not one the writer produces, so it is not treated as frameless.`,
     )
   }
+  const plannedPath = path.join(dependencies.outputDir, `${segmentName}.webm`)
   const moved = await moveSpoolToFramesFile({
+    clock: dependencies.clock,
     linkFile: dependencies.linkFile,
-    plannedPath: path.join(dependencies.outputDir, `${segmentName}.webm`),
+    plannedPath,
     removeSpool,
     spoolPath,
   })
   if ('error' in moved) {
     return {
       kind: 'left',
-      reason: `its frames could not be moved: ${describeError(moved.error)}`,
+      reason: `its frames could not be moved: ${describeError(moved.error)}. Retry recovery or convert the spool with ${describeConversion(spoolPath, plannedPath)}`,
     }
   }
   return moved.spoolRemoved
@@ -379,12 +402,14 @@ const warnAboutRecovery = (
   }
   if (left.length > 0) {
     const spools = left.length === 1 ? 'spool' : 'spools'
+    const location =
+      left.length === 1 ? 'stays where it is' : 'stay where they are'
     const reasons = left
       .map(({ path: spoolPath, reason }) => `${spoolPath} (${reason})`)
       .join('; ')
     log(
       'warn',
-      `${LOG_PREFIX} ${left.length.toString()} frame ${spools} could not be recovered and stay where they are: ${reasons}`,
+      `${LOG_PREFIX} ${left.length.toString()} frame ${spools} could not be recovered and ${location}: ${reasons}`,
     )
   }
 }
@@ -420,6 +445,9 @@ const removeIfEmpty = async (
     return true
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') {
+      return true
+    }
     if (code === 'ENOTEMPTY' || code === 'EEXIST') {
       return false
     }

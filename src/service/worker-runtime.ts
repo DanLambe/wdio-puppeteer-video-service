@@ -173,6 +173,7 @@ export class WdioPuppeteerVideoWorkerRuntime
       runFfmpeg: composition.runFfmpeg,
     })
     const mediaPipeline = new MediaPipeline({
+      clock: composition.clock,
       failurePolicy: this._options.failurePolicy,
       fileSystem: this._fileSystem,
       log: (level, message, details) => {

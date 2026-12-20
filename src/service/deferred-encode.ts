@@ -5,6 +5,7 @@ import { reserveArtifactPath } from './artifact-integrity.js'
 import type { ClockBoundary, FileSystemBoundary } from './boundaries.js'
 import type { SegmentTab, SpooledSegment } from './capture-session.js'
 import type { ActiveSegment, OutputFormat } from './constants.js'
+import { FfmpegCloseUnconfirmedError } from './ffmpeg-outcome.js'
 import type { FfmpegRunResult } from './ffmpeg-runner.js'
 import type { FfmpegRuntime } from './ffmpeg-runtime.js'
 import { removeFileWithRetry } from './file-removal.js'
@@ -22,6 +23,7 @@ import {
   type SpoolEncodeResult,
   type SpoolEncodeRunner,
 } from './spool-encode.js'
+import { spoolHoldName } from './spool-name.js'
 
 /** The limits of a recording's end-of-recording encode step. */
 export interface DeferredEncodeLimits {
@@ -114,6 +116,11 @@ interface EncodeStep {
 
 type Attempt =
   | { readonly ok: true; readonly outputPath: string }
+  | {
+      readonly closeUnconfirmed: true
+      readonly failure: string
+      readonly outputPath: string
+    }
   | {
       readonly ok: false
       readonly failure: string
@@ -230,12 +237,20 @@ export class DeferredEncoder {
         break
       }
       const result = await this.attempt(held, step, outputPath)
+      if ('closeUnconfirmed' in result) {
+        // Neither path is safe to inspect, publish, retry or move yet.
+        await this.holdForManualRecovery(held.spool.path)
+        return {
+          kind: 'kept',
+          failure: `Segment ${held.part.toString()} could not be encoded. ${result.failure} Kept the spool at ${held.spool.path} and the reserved output at ${result.outputPath}.`,
+        }
+      }
       if (result.ok) {
         return this.completeEncoded(held, result.outputPath)
       }
       last = result
       outputPath = result.outputPath
-      if (!result.retryable) {
+      if (!result.retryable || attempt === MAX_ATTEMPTS) {
         break
       }
       this.log(
@@ -255,17 +270,17 @@ export class DeferredEncoder {
     let run: FfmpegRunResult | undefined
     const runner: SpoolEncodeRunner = async (process) => {
       await this.ffmpeg.run(process.args, process.operation, {
+        errorOnly: true,
         onResult: (result) => {
           run = result
         },
         signal: step.signal,
       })
       if (run?.kind === 'exited') {
-        return {
-          code: run.code,
-          diagnostic: run.diagnostic,
-          signal: run.signal,
-        }
+        return run
+      }
+      if (run?.kind === 'stopped' && run.closeUnconfirmed) {
+        throw new FfmpegCloseUnconfirmedError(process.operation)
       }
       throw new Error(this.describeUnfinishedRun(run, step))
     }
@@ -321,6 +336,13 @@ export class DeferredEncoder {
       }
     }
     const target = encoded.outputPath
+    if (!encoded.result.ok && encoded.result.closeUnconfirmed) {
+      return {
+        closeUnconfirmed: true,
+        failure: encoded.result.reason,
+        outputPath: target,
+      }
+    }
     const outputBytes = await this.sizeOf(target)
     if (encoded.result.ok && outputBytes > 0 && held.clean) {
       return { ok: true, outputPath: target }
@@ -336,7 +358,8 @@ export class DeferredEncoder {
       retryable:
         held.clean &&
         outputBytes === 0 &&
-        (run?.kind === 'exited' || run?.kind === 'spawn-failed'),
+        (run?.kind === 'exited' ||
+          (run?.kind === 'spawn-failed' && run.retryable === true)),
     }
   }
 
@@ -403,8 +426,28 @@ export class DeferredEncoder {
     return { failure, kind: 'kept', ...(partial ? { partial } : {}) }
   }
 
+  private async holdForManualRecovery(spoolPath: string): Promise<void> {
+    const marker = spoolHoldName(path.basename(spoolPath))
+    if (!marker) {
+      // The launcher only considers recognized spool names.
+      return
+    }
+    const markerPath = path.join(path.dirname(spoolPath), marker)
+    try {
+      await fs.writeFile(markerPath, '', { flag: 'wx' })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        this.log(
+          'warn',
+          `[WdioPuppeteerVideoService] Could not mark ${spoolPath} for manual recovery. Launcher recovery may move it. ${describeError(error)}`,
+        )
+      }
+    }
+  }
+
   private moveToFramesFile(spool: UnencodedSpool): Promise<FramesFileMove> {
     return moveSpoolToFramesFile({
+      clock: this.clock,
       linkFile: this.linkFile,
       plannedPath: spool.plannedPath,
       removeSpool: (spoolPath) =>
@@ -419,7 +462,7 @@ export class DeferredEncoder {
 
   /** Why no more work may start, once the budget is spent or work stopped. */
   private describeStoppedStep(step: EncodeStep): string | undefined {
-    if (step.signal.aborted) {
+    if (step.signal.aborted || this.clock.now() >= step.deadline) {
       return `the deferred-encode budget of ${formatSeconds(step.budgetMs)} ran out`
     }
     if (!this.ffmpeg.isAcceptingWork) {

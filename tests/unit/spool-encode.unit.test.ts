@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
 import type { ScreencastSpool } from '../../src/service/frame-sink.js'
 import {
   createFfmpegArguments,
@@ -120,6 +121,10 @@ describe('spool encode', () => {
 
   it.each([
     [
+      { code: 0, diagnostic: 'Invalid PNG signature', signal: null },
+      'FFmpeg reported errors while encoding the frame spool: Invalid PNG signature',
+    ],
+    [
       { code: 1, diagnostic: 'Invalid data found', signal: null },
       'FFmpeg exited with code 1 while encoding the frame spool: Invalid data found',
     ],
@@ -153,6 +158,25 @@ describe('spool encode', () => {
     ).resolves.toEqual({
       ok: false,
       reason: `FFmpeg could not encode the frame spool: ${message}`,
+    })
+  })
+
+  it('preserves an unconfirmed close returned by an encoder even with code zero', async () => {
+    const closeUnconfirmed = new FfmpegCloseUnconfirmedError('spool encode')
+    await expect(
+      encodeSpool(
+        { ffmpegPath: 'ffmpeg', outputPath: 'part.webm', spool },
+        async () => ({
+          code: 0,
+          signal: null,
+          diagnostic: '',
+          closeUnconfirmed,
+        }),
+      ),
+    ).resolves.toEqual({
+      ok: false,
+      closeUnconfirmed: true,
+      reason: expect.stringContaining(closeUnconfirmed.message),
     })
   })
 })

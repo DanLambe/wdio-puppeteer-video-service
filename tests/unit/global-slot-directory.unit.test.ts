@@ -3,12 +3,83 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  arePlainDirectories,
   cleanupGlobalSlotRunDirectory,
   isDirectChildDirectory,
   resolveGlobalSlotRunDirectories,
 } from '../../src/service/global-slot-directory.js'
 
 describe('global slot run directories', () => {
+  it.each(['root', 'run', 'intermediate'] as const)(
+    'refuses a junction at the %s level without touching the target',
+    async (location) => {
+      const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'slot-link-'))
+      try {
+        const outside = path.join(directory, 'outside')
+        const lockDir = path.join(directory, 'locks')
+        const linked =
+          location === 'root' ? lockDir : path.join(lockDir, 'finished')
+        const target =
+          location === 'root' ? path.join(outside, 'finished') : outside
+        await fs.mkdir(path.join(target, 'post-process'), { recursive: true })
+        if (location !== 'root') {
+          await fs.mkdir(lockDir)
+        }
+        await fs.symlink(
+          outside,
+          linked,
+          process.platform === 'win32' ? 'junction' : 'dir',
+        )
+        const check =
+          location === 'intermediate'
+            ? arePlainDirectories(
+                [lockDir, path.join(linked, 'post-process')],
+                (directory) => directory,
+              )
+            : cleanupGlobalSlotRunDirectory({ lockDir, runId: 'finished' })
+        await expect(check).rejects.toThrow('not a plain directory')
+        expect(await fs.readdir(target)).toEqual(['post-process'])
+        expect((await fs.lstat(linked)).isSymbolicLink()).toBe(true)
+      } finally {
+        await fs.rm(directory, { force: true, recursive: true })
+      }
+    },
+  )
+
+  it('refuses a custom lock root under a junction inside the output directory', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'slot-output-'))
+    try {
+      const outputDir = path.join(directory, 'output')
+      const outside = path.join(directory, 'outside')
+      const parent = path.join(outputDir, 'linked')
+      const lockDir = path.join(parent, 'slots')
+      const run = path.join(outside, 'slots', 'finished')
+      await fs.mkdir(outputDir)
+      await fs.mkdir(run, { recursive: true })
+      await fs.symlink(
+        outside,
+        parent,
+        process.platform === 'win32' ? 'junction' : 'dir',
+      )
+      await expect(
+        cleanupGlobalSlotRunDirectory({
+          lockDir,
+          outputDir,
+          runId: 'finished',
+        }),
+      ).rejects.toThrow('not a plain directory')
+      expect(await fs.readdir(run)).toEqual([])
+    } finally {
+      await fs.rm(directory, { force: true, recursive: true })
+    }
+  })
+
+  it('rejects an escaped descendant before checking for missing directories', async () => {
+    await expect(
+      arePlainDirectories(['missing', '../outside'], () => 'Refused'),
+    ).rejects.toThrow('outside')
+  })
+
   it('resolves independent pools beneath the same run for default and explicit roots', () => {
     expect(resolveGlobalSlotRunDirectories({ runId: 'run-1' }).root).toBe(
       path.join('videos', '.wdio-video-global-slots'),

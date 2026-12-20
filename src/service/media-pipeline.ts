@@ -1,18 +1,28 @@
 import type { FailurePolicy } from '../types.js'
 import { publishAtomicArtifact } from './artifact-integrity.js'
-import type { FileSystemBoundary, ProcessBoundary } from './boundaries.js'
+import {
+  type ClockBoundary,
+  type FileSystemBoundary,
+  type ProcessBoundary,
+  systemClock,
+} from './boundaries.js'
 import type { MergeExecutionOptions } from './constants.js'
+import {
+  type FileRemovalDependencies,
+  removeFileWithRetry,
+} from './file-removal.js'
 import type { ServiceLogger } from './logging.js'
 import {
   buildH264TranscodeArgs,
   buildMediaValidationArgs,
   mergeSegmentPathsToOutput,
+  type RunMediaProcess,
 } from './post-process.js'
 
 export interface MediaPipelineRuntime {
   /** How the detected FFmpeg keeps frame timestamps when transcoding. */
   readonly timestampPassthroughArgs: readonly string[]
-  run(args: string[], operation: string): Promise<boolean>
+  run: RunMediaProcess
   withPostProcessSlot<T>(
     operation: string,
     task: () => Promise<T>,
@@ -20,6 +30,7 @@ export interface MediaPipelineRuntime {
 }
 
 export interface MediaPipelineOptions {
+  readonly clock?: ClockBoundary
   readonly failurePolicy: FailurePolicy
   readonly fileSystem: FileSystemBoundary
   readonly log: ServiceLogger
@@ -39,7 +50,7 @@ export interface TranscodeRequest {
 
 export class MediaPipeline {
   private readonly failurePolicy: FailurePolicy
-  private readonly fileSystem: FileSystemBoundary
+  private readonly removal: FileRemovalDependencies
   private readonly log: ServiceLogger
   private readonly outputDir: string
   private readonly process: ProcessBoundary
@@ -47,7 +58,11 @@ export class MediaPipeline {
 
   constructor(options: MediaPipelineOptions) {
     this.failurePolicy = options.failurePolicy
-    this.fileSystem = options.fileSystem
+    this.removal = {
+      clock: options.clock ?? systemClock,
+      fileSystem: options.fileSystem,
+      log: options.log,
+    }
     this.log = options.log
     this.outputDir = options.outputDir
     this.process = options.process
@@ -59,6 +74,7 @@ export class MediaPipeline {
       'transcode',
       () =>
         publishAtomicArtifact({
+          clock: this.removal.clock,
           desiredPath: options.outputPath,
           ...(options.onPublished === undefined
             ? {}
@@ -80,6 +96,7 @@ export class MediaPipeline {
             this.runtime.run(
               buildMediaValidationArgs(temporaryPath),
               'transcode validation',
+              { errorOnly: true },
             ),
           warn: (message) => {
             this.log('warn', message)
@@ -91,9 +108,11 @@ export class MediaPipeline {
     }
 
     if (options.deleteOriginal && options.inputPath !== publishedPath) {
-      await this.fileSystem.unlink(options.inputPath).catch(() => {
-        /* best-effort source cleanup after verified publication */
-      })
+      await removeFileWithRetry(
+        this.removal,
+        options.inputPath,
+        'transcode source',
+      )
     }
     return publishedPath
   }
@@ -103,7 +122,9 @@ export class MediaPipeline {
       mergeSegmentPathsToOutput({
         ...options,
         outputDir: this.outputDir,
-        runFfmpeg: (args, operation) => this.runtime.run(args, operation),
+        process: this.process,
+        removal: this.removal,
+        runFfmpeg: this.runtime.run.bind(this.runtime),
         warn: (message) => {
           this.log('warn', message)
         },

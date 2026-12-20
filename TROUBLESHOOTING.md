@@ -330,10 +330,25 @@ either `processing.timing`, and none of them is merged.
   was replayed into it. The recording keeps spooling and is encoded when its
   test ends; this is a warning, not a failure, unless the disk limits above
   follow.
-- `Discarded recording was incomplete (…)`: retention discarded a passing test's
-  video, but its capture had already failed for one of the reasons above. The
-  manifest records the failure without segments, so the cause stays visible even
-  though no video is kept.
+- `Recording was incomplete (…)` means the capture failed and the affected
+  segment cannot be processed. Retention may already have discarded it, or
+  FFmpeg may still have the file open. Check the reason in the warning.
+
+## FFmpeg reported errors or did not confirm close
+
+Live encoding, deferred encoding and output validation run with FFmpeg's
+error-only logging. A decoder can drop frames and exit with code zero.
+The service treats nonblank error output anywhere in one of those jobs as
+a failure, even if the message has scrolled out of the diagnostic tail.
+Metadata probes and custom transcode arguments can produce ordinary
+diagnostics, so this check applies to the separate validation pass.
+
+After forced termination the service waits up to 500 ms for the child to
+close. If close is unconfirmed, it leaves potentially open files in place
+and withholds the result from publication. Check the warning for the affected
+paths. A deferred spool with a sibling `.hold-<uuid>` marker is excluded
+from automatic launcher recovery. Confirm that FFmpeg has stopped before
+converting the spool manually or removing the marker and leftover files.
 
 ## A deferred recording left a `.frames.mkv` file
 
@@ -403,12 +418,13 @@ Give tests distinct full titles, and do not rely on case alone to tell them apar
 ## Merge or transcode fails
 
 The service preserves source recordings and removes unpublished temporary
-output. Enable debug logging, inspect the FFmpeg command/error, and verify free
+output once FFmpeg has closed. Enable debug logging, inspect the FFmpeg command/error, and verify free
 disk space and codec support. Increase `processing.ffmpeg.timeoutMs` only when
 the operation is demonstrably healthy but slow.
 
 Final output publication uses a hard link so a concurrent worker can never
-overwrite an existing artifact. FAT/exFAT, some network shares, container bind
+overwrite an existing artifact. Windows sharing errors (`EBUSY` and `EPERM`)
+get up to three retries at 50 ms intervals. FAT/exFAT, some network shares, container bind
 mounts, or restricted filesystems may reject hard links. Move `outputDir` to a
 local hard-link-capable filesystem when diagnostics report an unsupported link
 operation. The service preserves the source recording in this case.
@@ -441,6 +457,12 @@ removing its directory. A later invocation uses fresh capacity. Normal launcher
 completion removes only its own run directory, including after manifest/report
 errors. If the launcher crashes, its old directory may remain but cannot block
 a new run. Remove abandoned directories only after confirming their runs ended.
+
+During recovery, `.wl-<hash>` is a guard directory containing one owner's
+randomly named marker. A private `.ws-<token>` directory can remain after a
+crash before publication. It does not block the next attempt. Leave both
+directories alone during a run. Use plain directories for service-owned
+paths. The service refuses symlinks and Windows junctions during cleanup.
 
 Permission, read/write, and directory failures are operational errors, not busy
 slots. A faulty candidate does not abandon the wait for other healthy-but-busy
@@ -515,6 +537,13 @@ manifest aggregation and report generation warn and stop under
 aside, inspect or recover it, and rerun to create a new manifest. Long-lived
 output directories accumulate run records until the manifest is archived or
 removed explicitly.
+
+If the launcher loses ownership of the manifest lock before publication, it
+keeps the last published manifest and the pending journals. Inspect the lock
+owner and check for other processes replacing files under `outputDir`.
+Use a plain directory and plain files for the manifest, journals and reporter
+fragments. The reporter's file name must be a single component without `/`
+or `\`.
 
 ## Windows path or filename errors
 

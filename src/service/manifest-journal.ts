@@ -7,6 +7,11 @@ import {
   type ManifestToolVersions,
   validateVideoManifest,
 } from '../manifest.js'
+import { readPlainFileSnapshot } from './boundaries.js'
+import {
+  arePlainDirectories,
+  isSafeGlobalSlotRunId,
+} from './global-slot-directory.js'
 import type { ManifestRunContext } from './manifest-context.js'
 import { normalizeManifestPath } from './manifest-paths.js'
 
@@ -114,6 +119,18 @@ export const getManifestJournalDirectory = (
   return path.join(getManifestRunDirectory(context), 'journals')
 }
 
+export const checkManifestDirectories = (
+  context: ManifestRunContext,
+): Promise<boolean> => {
+  if (!isSafeGlobalSlotRunId(context.runId)) {
+    throw new TypeError('Unsafe manifest run ID.')
+  }
+  return arePlainDirectories(
+    [context.outputDir, getManifestJournalDirectory(context)],
+    (directory) => `Refusing to access manifest directory ${directory}`,
+  )
+}
+
 export const createManifestJournalPath = (
   context: ManifestRunContext,
   cid: string,
@@ -127,6 +144,7 @@ export const createManifestJournalPath = (
 export const parseManifestJournals = async (
   context: ManifestRunContext,
 ): Promise<ParsedManifestJournals> => {
+  await checkManifestDirectories(context)
   const journalDirectory = getManifestJournalDirectory(context)
   const journalNames = await fs
     .readdir(journalDirectory)
@@ -171,7 +189,7 @@ const collectJournalFile = async (
   diagnostics: ManifestDiagnostic[],
   tools: Partial<ManifestToolVersions>,
 ): Promise<void> => {
-  const content = await fs.readFile(journalPath, 'utf8')
+  const { contents: content } = await readPlainFileSnapshot(journalPath)
   const lines = content.split('\n')
   const lastNonEmptyIndex = lines.findLastIndex(
     (line) => line.trim().length > 0,

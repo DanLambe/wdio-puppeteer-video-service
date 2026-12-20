@@ -752,7 +752,7 @@ describe('a spool left by a killed worker', () => {
     expect(spans).toHaveLength(3)
   })
 
-  it('encodes a spool cut off mid-block up to its last complete frame', async () => {
+  it('flags a truncated spool but preserves every complete frame for recovery', async () => {
     const colors: SolidColor[] = ['red', 'green', 'blue']
     const frames = Array.from({ length: 8 }, (_unused, second) => ({
       at: second,
@@ -773,7 +773,20 @@ describe('a spool left by a killed worker', () => {
     expect(offset).toBeGreaterThan(0)
     await fs.writeFile(spoolPath, bytes.subarray(0, offset + 20))
     const output = await reserveOutput('killed-truncated', 'webm')
-    await encodeSpooled(recorder, output)
+    const capture = recorder.output
+    if (capture.kind !== 'spool') {
+      throw new Error('The recording was not spooled')
+    }
+    const encoded = await encodeSpool(
+      { ffmpegPath, outputPath: output, spool: capture.spool },
+      runFfmpegProcess,
+    )
+    // FFmpeg can salvage complete blocks and still report a truncated input.
+    expect(encoded).toMatchObject({
+      ok: false,
+      reason: expect.stringMatching(/reported errors|exited with code/),
+    })
+    expect(await fs.readFile(spoolPath)).toEqual(bytes.subarray(0, offset + 20))
 
     // Every complete block before the cut, the last one lasting a step.
     const blocks = parseMatroskaStream(bytes.subarray(0, offset + 20)).frames

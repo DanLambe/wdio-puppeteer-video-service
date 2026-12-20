@@ -8,6 +8,7 @@ import {
   systemClock,
 } from '../../src/service/boundaries.js'
 import { RECORDER_STOP_TIMEOUT_MS } from '../../src/service/constants.js'
+import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
 import {
   EncoderSink,
   type SpoolFileStream,
@@ -621,6 +622,61 @@ const settle = (): Promise<void> =>
   new Promise((resolve) => setImmediate(resolve))
 
 describe('screencast recorder timeline under a stalled encoder', () => {
+  it.each(['write', 'drain'] as const)(
+    'marks an unexpected %s failure incomplete, releases frames and settles stop',
+    async (stage) => {
+      const ffmpeg = createStalledFfmpeg()
+      const run = await startRecorder({}, 100, ffmpeg)
+      const error = new Error('writer failed')
+      const failure =
+        stage === 'write'
+          ? vi
+              .spyOn(EncoderSink.prototype, 'write')
+              .mockImplementationOnce(() => {
+                throw error
+              })
+          : vi
+              .spyOn(EncoderSink.prototype, 'waitForDrain')
+              .mockRejectedValueOnce(error)
+      try {
+        run.frame('second', 101)
+        run.frame('third', 102)
+        await settle()
+        expect(run.recorder.incompleteReason).toContain('writer failed')
+        expect(run.recorder.queueStats).toMatchObject({
+          pendingBytes: 0,
+          pendingBlocks: 0,
+        })
+        expect(run.session.listenerCount('Page.screencastFrame')).toBe(0)
+      } finally {
+        failure.mockRestore()
+        ffmpeg.release()
+        await run.recorder.stop({ tailFrame: false })
+      }
+      expect(run.recorder.incompleteReason).toContain('writer failed')
+    },
+  )
+
+  it('reports a broken encoder input even if the child later exits successfully', async () => {
+    const run = await startRecorder()
+    run.child.stdin?.emit('error', new Error('EPIPE during write'))
+    await run.recorder.stop({ tailFrame: false })
+    expect(run.recorder.incompleteReason).toContain('EPIPE during write')
+  })
+
+  it('reports a stalled input that closes without an error before stop ends it', async () => {
+    const run = await startRecorder({}, 100, createStalledFfmpeg())
+    run.frame('second', 101)
+    run.child.stdin?.destroy()
+    await settle()
+    const stopping = run.recorder.stop({ tailFrame: false })
+    await settle()
+    exitEncoder(run.child, { code: 0 })
+    await stopping
+    expect(run.recorder.incompleteReason).toContain('closed its input')
+    expect(run.recorder.queueStats.pendingBlocks).toBe(0)
+  })
+
   it('keeps each frame on its own span when the encoder blocks and recovers', async () => {
     // An earlier attempt at bounding the encoder queue stopped advancing the
     // timeline when the queue grew, then backfilled the missed span with
@@ -1447,6 +1503,7 @@ describe('screencast recorder frame timing', () => {
         /^x+\n\[png @ 0\] Invalid PNG signature$/u,
       ),
       signal: null,
+      stderrError: true,
     })
     expect(harness.recorder.ffmpegResult.diagnostic.length).toBeLessThanOrEqual(
       4_000,
@@ -1455,6 +1512,18 @@ describe('screencast recorder frame timing', () => {
     await harness.recorder.stop()
 
     expect(harness.recorder.ffmpegResult.code).toBe(0)
+  })
+  it('retains evidence of an exit-zero encoder error beyond the diagnostic tail', async () => {
+    const run = await startRecorder()
+    run.child.stderr?.emit('data', Buffer.from('Corrupt packet\n'))
+    run.child.stderr?.emit('data', Buffer.alloc(5_000, 32))
+    await run.recorder.stop({ tailFrame: false })
+    expect(run.recorder.ffmpegResult).toEqual({
+      code: 0,
+      diagnostic: '',
+      signal: null,
+      stderrError: true,
+    })
   })
   it('decodes a character split across FFmpeg error chunks', async () => {
     const harness = await startRecorder()
@@ -1649,6 +1718,13 @@ describe('screencast recorder startup', () => {
       }
       const error = await result
       expect(error).toBeInstanceOf(Error)
+      if (event === 'exit') {
+        // Unlike the close case, the exited child never released its pipes.
+        expect(error).toBeInstanceOf(FfmpegCloseUnconfirmedError)
+        expect((error as Error).cause).toMatchObject({
+          message: expect.stringContaining('early encoder diagnostic'),
+        })
+      }
       expect((error as Error).message).toContain(
         event === 'error'
           ? 'encoder process error'

@@ -3,8 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { Writable } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { EncoderSink } from '../../src/service/frame-sink.js'
 import {
+  type EncoderSink,
   type SpoolFileStream,
   SpoolSink,
 } from '../../src/service/frame-sink.js'
@@ -311,6 +311,78 @@ describe('spool promotion replay', () => {
 })
 
 describe('spool promotion failure', () => {
+  it('leaves the reserved output alone if cancellation cannot confirm encoder close', async () => {
+    const harness = createHarness()
+    const spool = await harness.create()
+    spool.write(Buffer.from('frames'))
+    harness.stallEncoders()
+    const promotion = harness.promotionFor(spool)
+    promotion.start()
+    await harness.started()
+    const process = harness.processes[0]
+    process?.kill.mockImplementation(() => false)
+    await promotion.cancel()
+    expect(harness.switched).toHaveLength(0)
+    expect(harness.removed).toEqual([])
+    expect(harness.warnings.join(' ')).toContain(harness.planned)
+    expect(harness.warnings.join(' ')).toContain('did not confirm close')
+    process?.exit(1)
+    await spool.end()
+  })
+
+  it('keeps the spool if FFmpeg reports corruption while replaying', async () => {
+    const harness = createHarness()
+    const spool = await harness.create()
+    spool.write(Buffer.from('frames'))
+    harness.stallEncoders()
+    const promotion = harness.promotionFor(spool)
+    promotion.start()
+    await harness.started()
+    const process = harness.processes[0]
+    process?.child.stderr?.emit('data', Buffer.from('Corrupt packet'))
+    process?.release()
+    await vi.waitFor(() => expect(promotion.state).not.toBe('replaying'))
+    await promotion.cancel()
+    expect(promotion.state).toBe('failed')
+    expect(harness.switched).toHaveLength(0)
+    expect(harness.removed).toEqual([harness.planned])
+    expect(harness.warnings.join(' ')).toContain('Corrupt packet')
+    await spool.end()
+  })
+
+  it.each(['encoder failure', 'cancellation'] as const)(
+    'releases a stalled flush waiter on %s',
+    async (reason) => {
+      let release: (() => void) | undefined
+      const stream = new Writable({
+        write(_chunk, _encoding, callback) {
+          release = callback
+        },
+      }) as SpoolFileStream
+      Object.assign(stream, { bytesWritten: 0 })
+      const harness = createHarness({ openFile: () => stream })
+      const spool = await harness.create()
+      await fs.writeFile(harness.spoolPath, '')
+      const waiting = vi.spyOn(spool, 'waitForFlush')
+      spool.write(Buffer.from('buffered'))
+      const promotion = harness.promotionFor(spool)
+      promotion.start()
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledOnce())
+      const resumed = vi.fn()
+      void waiting.mock.results[0]?.value.then(resumed)
+      if (reason === 'encoder failure') {
+        harness.processes[0]?.child.emit('error', new Error('encoder failed'))
+        await waitForState(promotion, 'failed')
+      } else {
+        await promotion.cancel()
+      }
+      expect(resumed).toHaveBeenCalledOnce()
+      expect(harness.switched).toHaveLength(0)
+      release?.()
+      await spool.end()
+    },
+  )
+
   it('keeps spooling with one warning when the encoder cannot start', async () => {
     const harness = createHarness()
     harness.failSpawn(new Error('spawn ffmpeg ENOENT'))

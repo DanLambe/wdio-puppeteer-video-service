@@ -1,6 +1,8 @@
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   type FileSystemBoundary,
@@ -8,13 +10,22 @@ import {
   nodeProcess,
 } from '../../src/service/boundaries.js'
 import type { MergeExecutionOptions } from '../../src/service/constants.js'
+import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
+import {
+  type RunFfmpegOptions,
+  runFfmpeg,
+} from '../../src/service/ffmpeg-runner.js'
 import {
   MediaPipeline,
   type MediaPipelineRuntime,
 } from '../../src/service/media-pipeline.js'
 import type { FailurePolicy, LogLevel } from '../../src/types.js'
 
-type RunHandler = (args: string[], operation: string) => Promise<boolean>
+type RunHandler = (
+  args: string[],
+  operation: string,
+  options?: Pick<RunFfmpegOptions, 'errorOnly'>,
+) => Promise<boolean>
 
 class FakeMediaRuntime implements MediaPipelineRuntime {
   // Deliberately not the default spelling, to show the runtime's choice is used.
@@ -28,9 +39,13 @@ class FakeMediaRuntime implements MediaPipelineRuntime {
   runHandler: RunHandler = async () => true
   slotAvailable = true
 
-  async run(args: string[], operation: string): Promise<boolean> {
+  async run(
+    args: string[],
+    operation: string,
+    options?: Pick<RunFfmpegOptions, 'errorOnly'>,
+  ): Promise<boolean> {
     this.operations.push({ args: [...args], operation })
-    return this.runHandler(args, operation)
+    return this.runHandler(args, operation, options)
   }
 
   async withPostProcessSlot<T>(
@@ -181,10 +196,134 @@ describe('MediaPipeline', () => {
     ).resolves.toBe(outputPath)
 
     expect(unlinkAttempts).toEqual([inputPath])
+    expect(
+      harness.logEntries.some(({ message }) =>
+        message.includes('injected source cleanup failure'),
+      ),
+    ).toBe(true)
     await expect(fs.readFile(outputPath, 'utf8')).resolves.toBe(
       'verified-media',
     )
     await expect(fs.readFile(inputPath, 'utf8')).resolves.toBe('source-media')
+  })
+
+  it.each(['transcode', 'merge'])(
+    'preserves %s sources after a zero-exit validation with earlier errors',
+    async (kind) => {
+      const tempDir = await createTempDir(tempDirs)
+      const inputPath = path.join(tempDir, 'source.webm')
+      const outputPath = path.join(tempDir, 'recording.mp4')
+      await fs.writeFile(inputPath, 'source')
+      const harness = createHarness(tempDir)
+      const runs: boolean[] = []
+      harness.runtime.runHandler = async (args, operation, options) => {
+        const child = Object.assign(new EventEmitter(), {
+          kill: () => true,
+          stderr: new PassThrough(),
+        })
+        const result = runFfmpeg(
+          {
+            args,
+            available: true,
+            ffmpegPath: 'ffmpeg',
+            log: () => {},
+            markUnavailable: () => {},
+            operation,
+            timeoutMs: 0,
+            warnMissing: () => {},
+            ...options,
+          },
+          { spawnProcess: () => child },
+        )
+        if (operation === 'transcode') {
+          await fs.writeFile(args.at(-1) ?? '', 'candidate')
+          child.stderr.write('custom informational output')
+        } else {
+          child.stderr.write('VP9 decoder error')
+          child.stderr.write(' '.repeat(40_000))
+        }
+        child.emit('close', 0)
+        runs.push(await result)
+        return result
+      }
+      const published =
+        kind === 'merge'
+          ? await harness.pipeline.merge(
+              createMergeRequest([inputPath], outputPath, true),
+            )
+          : await harness.pipeline.transcode({
+              deleteOriginal: true,
+              ffmpegArgs: ['-v', 'info'],
+              inputPath,
+              outputPath,
+            })
+      expect(runs).toEqual(kind === 'merge' ? [false] : [true, false])
+      expect(published).toBeUndefined()
+      await expect(fs.readdir(tempDir)).resolves.toEqual(['source.webm'])
+    },
+  )
+
+  it('keeps the concat list, sources and candidate while a merge may still be running', async () => {
+    const tempDir = await createTempDir(tempDirs)
+    const segmentPaths = ['first.webm', 'second.webm'].map((name) =>
+      path.join(tempDir, name),
+    )
+    const mergedPath = path.join(tempDir, 'merged.webm')
+    await Promise.all(segmentPaths.map((file) => fs.writeFile(file, 'segment')))
+    const harness = createHarness(tempDir)
+    let concat = ''
+    let candidate = ''
+    harness.runtime.runHandler = async (args, operation) => {
+      concat = args[args.indexOf('-i') + 1] ?? ''
+      candidate = args.at(-1) ?? ''
+      await fs.writeFile(candidate, 'in flight')
+      throw new FfmpegCloseUnconfirmedError(operation)
+    }
+    await expect(
+      harness.pipeline.merge(
+        createMergeRequest(segmentPaths, mergedPath, true),
+      ),
+    ).resolves.toBeUndefined()
+    await expect(fs.stat(mergedPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    for (const file of [...segmentPaths, candidate, concat]) {
+      await expect(fs.stat(file)).resolves.toBeDefined()
+    }
+    expect(
+      harness.logEntries.some(({ message }) => message.includes(concat)),
+    ).toBe(true)
+  })
+
+  it('retries sharing violations on the concat list and verified merge sources', async () => {
+    const tempDir = await createTempDir(tempDirs)
+    const segmentPaths = ['first.webm', 'second.webm'].map((name) =>
+      path.join(tempDir, name),
+    )
+    const mergedPath = path.join(tempDir, 'merged.webm')
+    await Promise.all(segmentPaths.map((file) => fs.writeFile(file, 'segment')))
+    const failedOnce = new Set<string>()
+    const harness = createHarness(tempDir, 'warn', {
+      ...nodeFileSystem,
+      unlink: async (file) => {
+        if (!failedOnce.has(file)) {
+          failedOnce.add(file)
+          throw Object.assign(new Error('locked'), { code: 'EPERM' })
+        }
+        await fs.unlink(file)
+      },
+    })
+    harness.runtime.runHandler = async (args, operation) => {
+      if (operation === 'segment merge') {
+        await fs.writeFile(args.at(-1) ?? '', 'merged')
+      }
+      return true
+    }
+    await expect(
+      harness.pipeline.merge(
+        createMergeRequest(segmentPaths, mergedPath, true),
+      ),
+    ).resolves.toBe(mergedPath)
+    expect(failedOnce.size).toBe(3)
+    await expect(fs.readdir(tempDir)).resolves.toEqual(['merged.webm'])
   })
 
   it('preserves the source and removes partial output when transcode production fails', async () => {
@@ -514,7 +653,8 @@ describe('MediaPipeline', () => {
         ),
       ).resolves.toBeUndefined()
 
-      expect(link).toHaveBeenCalledTimes(2)
+      const retries = nodeProcess.platform === 'win32' && code === 'EPERM'
+      expect(link).toHaveBeenCalledTimes(retries ? 8 : 2)
       expect(rename).not.toHaveBeenCalled()
       expect(
         harness.runtime.operations.map(({ operation }) => operation),

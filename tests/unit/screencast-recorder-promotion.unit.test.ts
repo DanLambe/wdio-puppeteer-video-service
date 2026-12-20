@@ -5,6 +5,7 @@ import path from 'node:path'
 import type { CDPSession, Page } from 'puppeteer-core'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ClockBoundary } from '../../src/service/boundaries.js'
+import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
 import {
   recordScreencast,
   type ScreencastRecorder,
@@ -327,6 +328,83 @@ const labels = (bytes: Buffer): string[] => {
 }
 
 describe('a recorder across a promotion', () => {
+  it.each([true, false])(
+    'handles a startup failure after switching to a promoted encoder (closed=%s)',
+    async (closed) => {
+      const session = createSession()
+      const switched = Promise.withResolvers<void>()
+      const failure = new Error('Target closed during startScreencast')
+      Object.assign(session, {
+        async send(method: string) {
+          if (method === 'Page.startScreencast') {
+            await switched.promise
+            throw failure
+          }
+          return {}
+        },
+      })
+      const output = path.join(directory, 'segment_run2.webm')
+      const warn = vi.fn()
+      const remove = vi.fn(async (file: string) => {
+        await fs.unlink(file)
+        if (file === spoolPath()) {
+          switched.resolve()
+        }
+      })
+      await fs.mkdir(path.dirname(spoolPath()), { recursive: true })
+      const starting = recordScreencast(
+        createPage(session),
+        {
+          budget: new SpoolBudget(
+            { ...LIMITS, promoteBytes: 1, promoteFreeBytes: 100 },
+            { freeBytes: async () => 10 },
+          ),
+          ffmpegPath: 'ffmpeg',
+          format: 'webm',
+          fps: 10,
+          quality: 30,
+          scale: 1,
+          speed: 1,
+          spoolPath: spoolPath(),
+          promotion: {
+            ffmpegPath: 'ffmpeg',
+            plannedPath: plannedPath(),
+            remove,
+            warn,
+            reserveOutput: async () => {
+              await fs.writeFile(output, 'reserved')
+              return output
+            },
+          },
+        },
+        {
+          spawnProcess: (_command, args) => createFakeFfmpegProcess(args).child,
+          terminateProcessTree: async (child) => {
+            if (closed) {
+              child.kill('SIGKILL')
+            }
+          },
+        },
+      )
+      if (closed) {
+        await expect(starting).rejects.toBe(failure)
+        expect(warn).not.toHaveBeenCalled()
+        expect(await exists(output)).toBe(false)
+      } else {
+        await expect(starting).rejects.toBeInstanceOf(
+          FfmpegCloseUnconfirmedError,
+        )
+        await expect(starting).rejects.toMatchObject({
+          cause: failure,
+          message: failure.message,
+        })
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(output))
+        expect(await fs.readFile(output, 'utf8')).toBe('reserved')
+      }
+      expect(await exists(spoolPath())).toBe(false)
+    },
+  )
+
   it('promotes mid-stream and gives its encoder the stream a live recording gives it', async () => {
     const rig = await createRig({ limits: { promoteBytes: 400 } })
     await play(rig, FRAMES.slice(0, 20))

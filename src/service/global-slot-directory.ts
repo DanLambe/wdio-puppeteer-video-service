@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { DEFAULT_OUTPUT_DIR } from './constants.js'
 import { resolveGlobalRecordingLockDir } from './retry-state.js'
 
 const POST_PROCESS_DIRECTORY_NAME = 'post-process'
@@ -28,8 +29,14 @@ export const isDirectChildDirectory = (
   directory: string,
 ): boolean => path.dirname(path.resolve(directory)) === path.resolve(root)
 
+const isOutside = (relative: string): boolean =>
+  path.isAbsolute(relative) ||
+  relative === '..' ||
+  relative.startsWith(`..${path.sep}`)
+
 /**
- * Whether each directory, in order, is present as a plain directory: `false`
+ * Check the configured root and each step down to the last directory. An
+ * lstat of only the leaf would follow a junction higher up the tree. `false`
  * at the first that is missing. One that is a link, a junction or a file is
  * refused with a `TypeError`, since a link could lead anywhere; `refusal`
  * describes the refused operation for the message.
@@ -38,7 +45,28 @@ export const arePlainDirectories = async (
   directories: readonly string[],
   refusal: (directory: string) => string,
 ): Promise<boolean> => {
+  const steps: string[] = []
   for (const directory of directories) {
+    let parent = steps.at(-1)
+    if (parent === undefined) {
+      steps.push(path.resolve(directory))
+      continue
+    }
+    const relative = path.relative(parent, directory)
+    if (!relative) {
+      continue
+    }
+    if (isOutside(relative)) {
+      throw new TypeError(
+        `${refusal(directory)}: it is outside its parent directory.`,
+      )
+    }
+    for (const segment of relative.split(path.sep)) {
+      parent = path.join(parent, segment)
+      steps.push(parent)
+    }
+  }
+  for (const directory of steps) {
     const stats = await lstatIfPresent(directory)
     if (stats === undefined) {
       return false
@@ -48,6 +76,23 @@ export const arePlainDirectories = async (
     }
   }
   return true
+}
+
+/** Explicit lock pools may live outside outputDir. For a pool inside it,
+ * also check any intermediate directories from outputDir to the pool. */
+export const checkGlobalSlotDirectories = (
+  outputDir: string | undefined,
+  lockDir: string | undefined,
+  directory: string,
+): Promise<boolean> => {
+  const output = outputDir || DEFAULT_OUTPUT_DIR
+  const root = resolveGlobalRecordingLockDir(output, lockDir)
+  const external = isOutside(path.relative(output, root))
+  return arePlainDirectories(
+    external ? [root, directory] : [output, root, directory],
+    (unsafe) =>
+      `[WdioPuppeteerVideoService] Refusing to access global slots in ${unsafe}`,
+  )
 }
 
 const lstatIfPresent = async (
@@ -90,6 +135,14 @@ export const cleanupGlobalSlotRunDirectory = async (
     throw new TypeError(
       '[WdioPuppeteerVideoService] Refusing to clean a global-slot path outside its configured root.',
     )
+  }
+  const present = await checkGlobalSlotDirectories(
+    options.outputDir,
+    options.lockDir,
+    directories.run,
+  )
+  if (!present) {
+    return
   }
   await fs.rm(path.resolve(directories.run), { force: true, recursive: true })
 }

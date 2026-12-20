@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { isFfmpegCloseUnconfirmed } from './ffmpeg-outcome.js'
 import type { ScreencastSpool } from './frame-sink.js'
 import { createFfmpegArguments } from './screencast-arguments.js'
 import type { FfmpegResult } from './screencast-encoder.js'
@@ -28,7 +29,11 @@ export interface SpoolEncodeRequest {
 
 export type SpoolEncodeResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: string }
+  | {
+      readonly ok: false
+      readonly reason: string
+      readonly closeUnconfirmed?: true
+    }
 
 const SPOOL_ENCODE_OPERATION = 'spool encode'
 
@@ -56,20 +61,31 @@ export const encodeSpool = async (
       ffmpegPath: request.ffmpegPath,
       operation: SPOOL_ENCODE_OPERATION,
     })
+    if (result.closeUnconfirmed) {
+      throw result.closeUnconfirmed
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return {
       ok: false,
+      ...(isFfmpegCloseUnconfirmed(error) && { closeUnconfirmed: true }),
       reason: `FFmpeg could not encode the frame spool: ${message}`,
     }
   }
   const { code, diagnostic, signal } = result
-  if (code === 0 && signal === null) {
+  if (
+    code === 0 &&
+    signal === null &&
+    !result.stderrError &&
+    !diagnostic.trim()
+  ) {
     return { ok: true }
   }
   const exit = signal
     ? `was terminated by ${signal}`
-    : `exited with code ${String(code)}`
+    : code === 0
+      ? 'reported errors'
+      : `exited with code ${String(code)}`
   const detail = diagnostic ? `: ${diagnostic}` : '.'
   return {
     ok: false,

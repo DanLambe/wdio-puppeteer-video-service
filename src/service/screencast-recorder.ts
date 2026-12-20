@@ -4,6 +4,7 @@ import path from 'node:path'
 import type { CDPSession, Page } from 'puppeteer-core'
 import type { CaptureCrop, OutputFormat } from '../types.js'
 import { type ClockBoundary, systemClock } from './boundaries.js'
+import { FfmpegCloseUnconfirmedError } from './ffmpeg-outcome.js'
 import { removeFileWithRetry } from './file-removal.js'
 import {
   EncoderSink,
@@ -13,6 +14,7 @@ import {
   SpoolSink,
 } from './frame-sink.js'
 import { createMatroskaHeader, MatroskaBlockWriter } from './matroska-writer.js'
+import { describeError } from './normalization.js'
 import type { TerminateFfmpegProcessTree } from './process-supervisor.js'
 import {
   type CaptureCanvas,
@@ -349,6 +351,7 @@ export class ScreencastRecorder {
   // Bytes the pending blocks will add to the sink.
   private queuedBlockBytes = 0
   private draining = false
+  private writerFailed = false
   private idle: PromiseWithResolvers<void> | undefined
   private received = 0
   private stopping: Promise<void> | undefined
@@ -668,6 +671,9 @@ export class ScreencastRecorder {
     }
     if (previous) {
       this.fillTo(previous, this.gridPosition(frame.elapsedSeconds))
+      if (this.writerFailed) {
+        return false
+      }
     } else {
       this.firstReceivedAt = receivedAt
       this.firstTimestamp = timestamp
@@ -737,8 +743,8 @@ export class ScreencastRecorder {
     // Everything is with the sink; the held frame is no longer needed.
     this.releasePending()
     this.noteSinkFailure()
-    // A cancelled replay has aborted its encoder and removed its output, and
-    // a switched one has deleted its spool, before the recording is stopped.
+    // Give a cancelled replay time to finish its encoder cleanup, or a
+    // switched one to delete its spool, before the recording is stopped.
     await Promise.race([promotion, this.cancelled.promise])
     await Promise.race([this.sink.end(), this.cancelled.promise])
     if (await this.wasAborted()) {
@@ -885,7 +891,7 @@ export class ScreencastRecorder {
   }
 
   private enqueue(frame: ReceivedFrame, position: number): void {
-    if (!this.sink.writable) {
+    if (this.writerFailed || !this.sink.writable) {
       return
     }
     frameBytes(frame)
@@ -997,12 +1003,26 @@ export class ScreencastRecorder {
         batch += 1
         if (!accepted) {
           batch = 0
-          await Promise.race([sink.waitForDrain(), this.cancelled.promise])
+          // Aborting the sink releases its active drain waiter directly.
+          await sink.waitForDrain()
         } else if (batch >= WRITE_BATCH) {
           batch = 0
           await new Promise<void>((resolve) => setImmediate(resolve))
         }
         block = this.pending.shift()
+      }
+    } catch (error) {
+      // The pump also runs detached from frame events. A writer exception
+      // must fail the capture and release every queued block, including the
+      // block removed from the queue before the write failed.
+      this.writerFailed = true
+      this.releasePending()
+      if (!this.aborting) {
+        this.incomplete ??= `The ${SINK_NAMES[this.sink.kind]} could not write the screencast: ${describeError(error)}`
+        this.stopCapturing()
+        if (!this.stopping) {
+          void this.session.send('Page.stopScreencast').catch(() => undefined)
+        }
       }
     } finally {
       this.draining = false
@@ -1165,8 +1185,33 @@ export const recordScreencast = async (
       void session?.detach().catch(() => undefined)
       await sink.abort()
     }
-    if (sink.kind === 'spool') {
+    // A promotion may have switched sinks and disposed of the original
+    // spool while Page.startScreencast or the first frame was pending.
+    const output = recorder?.output
+    const uncertain =
+      recorder?.ffmpegResult.closeUnconfirmed ??
+      (sink.kind === 'encoder' ? sink.result.closeUnconfirmed : undefined)
+    if (output?.kind === 'encoded' && output.outputPath && promotion) {
+      if (uncertain) {
+        promotion.plan.warn(
+          `[WdioPuppeteerVideoService] ${uncertain.message} Preserved the promoted output at ${output.outputPath}.`,
+        )
+      } else {
+        await promotion.plan.remove(
+          output.outputPath,
+          'unused promoted recording output',
+        )
+      }
+    } else if (sink.kind === 'spool') {
       await disposeFailedSpool(sink, clock, options)
+    }
+    if (uncertain) {
+      // Keep startup's original diagnostic and cause. The caller uses the
+      // error type to skip deletion and to report the preserved path.
+      throw new FfmpegCloseUnconfirmedError('live encoder', {
+        message: describeError(error),
+        cause: error,
+      })
     }
     throw error
   } finally {

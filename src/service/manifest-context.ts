@@ -4,7 +4,10 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { ManifestToolVersions } from '../manifest.js'
 import { isSafeGlobalSlotRunId } from './global-slot-directory.js'
-import { getManifestJournalDirectory } from './manifest-journal.js'
+import {
+  checkManifestDirectories,
+  getManifestJournalDirectory,
+} from './manifest-journal.js'
 
 const require = createRequire(import.meta.url)
 
@@ -49,6 +52,7 @@ export const createManifestRunContext = async (
       puppeteer: readPackageVersion('puppeteer-core'),
     },
   }
+  await checkManifestDirectories(context)
   await fs.mkdir(getManifestJournalDirectory(context), { recursive: true })
   return context
 }

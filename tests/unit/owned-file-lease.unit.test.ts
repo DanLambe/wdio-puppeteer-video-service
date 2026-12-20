@@ -14,11 +14,16 @@ import {
   cleanupStaleOwnedFileLease,
   isTransientLeaseFileError,
   OWNED_FILE_LEASE_SCHEMA_VERSION,
-  OwnedFileLease,
   OwnedFileLeaseOperationalError,
   parseOwnedFileLeaseMetadata,
   tryAcquireOwnedFileLease,
 } from '../../src/service/owned-file-lease.js'
+
+const withoutInode = async (handle: import('node:fs/promises').FileHandle) => {
+  const stats = await handle.stat({ bigint: true })
+  vi.spyOn(handle, 'stat').mockResolvedValue(Object.assign(stats, { ino: 0n }))
+  return handle
+}
 
 const createProcess = (
   pid = 12345,
@@ -168,50 +173,22 @@ describe('owned file lease', () => {
     await lease?.release()
   })
 
-  it('captures fallback file identity after writing lease metadata', async () => {
-    const close = vi.fn(async () => {})
-    let statCalls = 0
-    let contents = ''
-    let exists = true
-    const fileHandle = {
-      close,
-      stat: async () => {
-        statCalls += 1
-        return statCalls === 1
-          ? { mtimeMs: 1, size: 0 }
-          : { mtimeMs: 2, size: contents.length }
-      },
-      truncate: async () => {
-        contents = ''
-      },
-      write: async (buffer: Buffer, offset: number, length: number) => {
-        contents += buffer.subarray(offset, offset + length).toString('utf8')
-        return { bytesWritten: length }
-      },
-    }
-    const fileSystem: FileSystemBoundary = {
+  it('permits release with the matching token on filesystems without inode numbers', async () => {
+    const filePath = await createLeasePath(tempDirs)
+    const noInode = {
       ...nodeFileSystem,
-      openExclusive: async () => fileHandle as never,
-      readText: async () => contents,
-      stat: async () => {
-        if (!exists) {
-          throw new Error('missing')
-        }
-        return { mtimeMs: 2, size: contents.length }
-      },
-      unlink: async () => {
-        exists = false
-      },
+      lstat: async (file: string) =>
+        Object.assign(await nodeFileSystem.lstat(file), { ino: 0n }),
+      openExclusive: async (file: string) =>
+        withoutInode(await nodeFileSystem.openExclusive(file)),
+      openRead: async (file: string) =>
+        withoutInode(await nodeFileSystem.openRead(file)),
     }
-
     const lease = await tryAcquireOwnedFileLease(
-      { filePath: 'lease.lock', invalidStaleMs: 100 },
-      { fileSystem, randomId: () => 'owner-token' },
+      { filePath, invalidStaleMs: 5000 },
+      { fileSystem: noInode },
     )
-
-    expect(lease).toBeDefined()
-    await expect(lease?.release()).resolves.toBe(true)
-    expect(close).toHaveBeenCalledOnce()
+    expect(await lease?.release()).toBe(true)
   })
 
   it('preserves a same-file replacement with a different owner token', async () => {
@@ -240,91 +217,18 @@ describe('owned file lease', () => {
   })
 
   it('requires file identity as well as the owner token', async () => {
-    const close = vi.fn(async () => {})
-    const contents = JSON.stringify({
-      schemaVersion: OWNED_FILE_LEASE_SCHEMA_VERSION,
-      ownerToken: 'owner-token',
-      pid: 12345,
-      createdAt: 1,
-      updatedAt: 1,
+    const filePath = await createLeasePath(tempDirs)
+    const lease = await tryAcquireOwnedFileLease({
+      filePath,
+      invalidStaleMs: 5000,
     })
-    const fileSystem = {
-      ...nodeFileSystem,
-      readText: async () => contents,
-      stat: async () => ({ dev: 2, ino: 2, mtimeMs: 1, size: 1 }),
-      unlink: vi.fn(async () => {}),
-    }
-    const lease = new OwnedFileLease({
-      createdAt: 1,
-      fileHandle: { close } as never,
-      fileIdentity: { dev: 1, ino: 1, mtimeMs: 1, size: 1 },
-      filePath: 'lease.lock',
-      fileSystem,
-      ownerToken: 'owner-token',
-      pid: 12345,
-    })
-
-    await expect(lease.isOwner()).resolves.toBe(false)
-    await expect(lease.release()).resolves.toBe(false)
-    expect(fileSystem.unlink).not.toHaveBeenCalled()
-    expect(close).toHaveBeenCalledOnce()
+    const contents = await fs.readFile(filePath, 'utf8')
+    await fs.rename(filePath, `${filePath}.original`)
+    await fs.writeFile(filePath, contents)
+    expect(await lease?.isOwner()).toBe(false)
+    expect(await lease?.release()).toBe(false)
+    expect(await fs.readFile(filePath, 'utf8')).toBe(contents)
   })
-
-  it.each([
-    {
-      name: 'birth time',
-      original: { birthtimeMs: 5, mtimeMs: 1, size: 10 },
-      current: { birthtimeMs: 5, mtimeMs: 2, size: 20 },
-    },
-    {
-      name: 'modification time and size',
-      original: { mtimeMs: 5, size: 10 },
-      current: { mtimeMs: 5, size: 10 },
-    },
-  ])(
-    'uses $name when device and inode identity are unavailable',
-    async ({ current, original }) => {
-      const close = vi.fn(async () => {})
-      let exists = true
-      const contents = JSON.stringify({
-        schemaVersion: OWNED_FILE_LEASE_SCHEMA_VERSION,
-        ownerToken: 'owner-token',
-        pid: 12345,
-        createdAt: 1,
-        updatedAt: 1,
-      })
-      const fileSystem: FileSystemBoundary = {
-        ...nodeFileSystem,
-        readText: async () => {
-          if (!exists) {
-            throw new Error('missing')
-          }
-          return contents
-        },
-        stat: async () => {
-          if (!exists) {
-            throw new Error('missing')
-          }
-          return current
-        },
-        unlink: async () => {
-          exists = false
-        },
-      }
-      const lease = new OwnedFileLease({
-        createdAt: 1,
-        fileHandle: { close } as never,
-        fileIdentity: original,
-        filePath: 'lease.lock',
-        fileSystem,
-        ownerToken: 'owner-token',
-        pid: 12345,
-      })
-
-      await expect(lease.isOwner()).resolves.toBe(true)
-      await expect(lease.release()).resolves.toBe(true)
-    },
-  )
 
   it('keeps live current, future, and legacy owners despite old timestamps', async () => {
     const tempDir = await createTempDir(tempDirs)
@@ -384,100 +288,57 @@ describe('owned file lease', () => {
   })
 
   it('treats an already missing lease and an unlink race as reclaimed', async () => {
-    const missingFileSystem: FileSystemBoundary = {
+    const filePath = await createLeasePath(tempDirs)
+    const onReclaimed = vi.fn()
+    const options = { filePath, invalidStaleMs: 100, onReclaimed }
+    expect(await cleanupStaleOwnedFileLease(options)).toBe(true)
+    await fs.writeFile(filePath, '{"pid":222}')
+    const fileSystem = {
       ...nodeFileSystem,
-      readText: async () => {
-        throw Object.assign(new Error('missing'), { code: 'ENOENT' })
-      },
-      stat: async () => {
-        throw Object.assign(new Error('missing'), { code: 'ENOENT' })
-      },
-    }
-    await expect(
-      cleanupStaleOwnedFileLease(
-        { filePath: 'missing.lock', invalidStaleMs: 100 },
-        { fileSystem: missingFileSystem },
-      ),
-    ).resolves.toBe(true)
-
-    const contents = JSON.stringify({ ownerId: 'dead', pid: 222 })
-    let statCalls = 0
-    const racedFileSystem: FileSystemBoundary = {
-      ...nodeFileSystem,
-      readText: async () => contents,
-      stat: async () => {
-        statCalls += 1
-        if (statCalls === 3) {
-          throw Object.assign(new Error('removed by another process'), {
-            code: 'ENOENT',
-          })
+      async unlink(file: string) {
+        await fs.unlink(file)
+        if (file === filePath) {
+          throw Object.assign(new Error('gone'), { code: 'ENOENT' })
         }
-        return { dev: 1, ino: 1, mtimeMs: 1, size: contents.length }
-      },
-      unlink: async () => {
-        throw Object.assign(new Error('removed by another process'), {
-          code: 'ENOENT',
-        })
       },
     }
-    await expect(
-      cleanupStaleOwnedFileLease(
-        { filePath: 'raced.lock', invalidStaleMs: 100 },
-        {
-          fileSystem: racedFileSystem,
-          process: createProcess(333, () => false),
+    expect(
+      await cleanupStaleOwnedFileLease(options, {
+        fileSystem,
+        process: createProcess(333, () => false),
+      }),
+    ).toBe(true)
+    expect(onReclaimed).not.toHaveBeenCalled()
+  })
+
+  it.each(['lstat', 'openRead'] as const)(
+    'reports denied %s instead of assuming the lease is missing',
+    async (method) => {
+      const filePath = await createLeasePath(tempDirs)
+      await fs.writeFile(filePath, '{"pid":222}')
+      const cause = Object.assign(new Error('permission denied'), {
+        code: 'EACCES',
+      })
+      const fileSystem = {
+        ...nodeFileSystem,
+        [method]: async () => {
+          throw cause
         },
-      ),
-    ).resolves.toBe(true)
-  })
-
-  it('does not claim an unreadable existing lease was reclaimed', async () => {
-    const unlink = vi.fn(async () => {})
-    const fileSystem: FileSystemBoundary = {
-      ...nodeFileSystem,
-      readText: async () => {
-        throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
-      },
-      stat: async () => ({ dev: 1, ino: 1, mtimeMs: 1, size: 10 }),
-      unlink,
-    }
-
-    await expect(
-      cleanupStaleOwnedFileLease(
-        { filePath: 'unreadable.lock', invalidStaleMs: 100 },
-        { fileSystem },
-      ),
-    ).rejects.toMatchObject({
-      name: 'OwnedFileLeaseOperationalError',
-      operation: 'inspect existing lease metadata',
-    })
-    expect(unlink).not.toHaveBeenCalled()
-  })
-
-  it('does not claim a lease is missing when all metadata access is denied', async () => {
-    const permissionError = Object.assign(new Error('permission denied'), {
-      code: 'EACCES',
-    })
-    const fileSystem: FileSystemBoundary = {
-      ...nodeFileSystem,
-      readText: async () => {
-        throw permissionError
-      },
-      stat: async () => {
-        throw permissionError
-      },
-    }
-
-    await expect(
-      cleanupStaleOwnedFileLease(
-        { filePath: 'inaccessible.lock', invalidStaleMs: 100 },
-        { fileSystem },
-      ),
-    ).rejects.toMatchObject({
-      name: 'OwnedFileLeaseOperationalError',
-      operation: 'inspect existing lease metadata',
-    })
-  })
+        unlink: vi.fn(),
+      }
+      await expect(
+        cleanupStaleOwnedFileLease(
+          { filePath, invalidStaleMs: 100 },
+          { fileSystem },
+        ),
+      ).rejects.toMatchObject({
+        name: 'OwnedFileLeaseOperationalError',
+        operation: 'inspect existing lease metadata',
+        cause,
+      })
+      expect(fileSystem.unlink).not.toHaveBeenCalled()
+    },
+  )
 
   it('applies the invalid-file grace period at its exact boundary', async () => {
     const leasePath = await createLeasePath(tempDirs)
@@ -527,86 +388,64 @@ describe('owned file lease', () => {
     await expect(fs.readFile(leasePath, 'utf8')).resolves.toBe(replacement)
   })
 
-  it('does not remove a path whose file identity changes during cleanup', async () => {
-    const unlink = vi.fn(async () => {})
-    const contents = JSON.stringify({ ownerId: 'old', pid: 222 })
-    let statCount = 0
-    const fileSystem: FileSystemBoundary = {
+  it('preserves a replacement with identical metadata during recovery', async () => {
+    const filePath = await createLeasePath(tempDirs)
+    const contents = '{"pid":222}'
+    await fs.writeFile(filePath, contents)
+    const fileSystem = {
       ...nodeFileSystem,
-      readText: async () => contents,
-      stat: async () => {
-        statCount += 1
-        return { dev: 1, ino: statCount, mtimeMs: 1, size: 1 }
+      async rename(from: string, to: string) {
+        await fs.rename(filePath, `${filePath}.original`)
+        await fs.writeFile(filePath, contents)
+        await fs.rename(from, to)
       },
-      unlink,
     }
-
-    await expect(
-      cleanupStaleOwnedFileLease(
-        { filePath: 'lease.lock', invalidStaleMs: 100 },
+    expect(
+      await cleanupStaleOwnedFileLease(
+        { filePath, invalidStaleMs: 100 },
         { fileSystem, process: createProcess(333, () => false) },
       ),
-    ).resolves.toBe(false)
-    expect(unlink).not.toHaveBeenCalled()
+    ).toBe(false)
+    expect(await fs.readFile(filePath, 'utf8')).toBe(contents)
   })
 
-  it('discards a partial metadata write only when the candidate is unchanged', async () => {
-    const close = vi.fn(async () => {})
-    const unlink = vi.fn(async () => {})
-    const fileHandle = {
-      close,
-      stat: async () => ({ dev: 1, ino: 1, mtimeMs: 1, size: 0 }),
-      truncate: async () => {},
-      write: async () => ({ bytesWritten: 0 }),
-    }
-    const fileSystem: FileSystemBoundary = {
-      ...nodeFileSystem,
-      openExclusive: async () => fileHandle as never,
-      stat: async () => ({ dev: 1, ino: 1, mtimeMs: 1, size: 0 }),
-      unlink,
-    }
-
-    await expect(
-      tryAcquireOwnedFileLease(
-        { filePath: 'lease.lock', invalidStaleMs: 100 },
-        { fileSystem },
-      ),
-    ).rejects.toMatchObject({
-      name: 'OwnedFileLeaseOperationalError',
-      operation: 'write ownership metadata',
-    })
-    expect(close).toHaveBeenCalledOnce()
-    expect(unlink).toHaveBeenCalledWith('lease.lock')
-  })
-
-  it('does not discard a failed candidate after its path identity changes', async () => {
-    const close = vi.fn(async () => {})
-    const unlink = vi.fn(async () => {})
-    const fileHandle = {
-      close,
-      stat: async () => ({ dev: 1, ino: 1, mtimeMs: 1, size: 0 }),
-      truncate: async () => {},
-      write: async () => ({ bytesWritten: 0 }),
-    }
-    const fileSystem: FileSystemBoundary = {
-      ...nodeFileSystem,
-      openExclusive: async () => fileHandle as never,
-      stat: async () => ({ dev: 1, ino: 2, mtimeMs: 1, size: 0 }),
-      unlink,
-    }
-
-    await expect(
-      tryAcquireOwnedFileLease(
-        { filePath: 'lease.lock', invalidStaleMs: 100 },
-        { fileSystem },
-      ),
-    ).rejects.toMatchObject({
-      name: 'OwnedFileLeaseOperationalError',
-      operation: 'write ownership metadata',
-    })
-    expect(close).toHaveBeenCalledOnce()
-    expect(unlink).not.toHaveBeenCalled()
-  })
+  it.each(['empty', 'replacement', 'partial'] as const)(
+    'discards only an unchanged empty failed candidate (%s)',
+    async (kind) => {
+      const filePath = await createLeasePath(tempDirs)
+      const fileSystem = {
+        ...nodeFileSystem,
+        async openExclusive(file: string) {
+          const handle = await nodeFileSystem.openExclusive(file)
+          if (file === filePath) {
+            vi.spyOn(handle, 'write').mockImplementationOnce(async () => {
+              if (kind === 'replacement') {
+                await fs.rename(file, `${file}.original`)
+                await fs.writeFile(file, '')
+              } else if (kind === 'partial') {
+                await fs.writeFile(file, '{')
+              }
+              return { bytesWritten: 0, buffer: '' }
+            })
+          }
+          return handle
+        },
+      }
+      await expect(
+        tryAcquireOwnedFileLease(
+          { filePath, invalidStaleMs: 5000 },
+          { fileSystem },
+        ),
+      ).rejects.toMatchObject({ operation: 'write ownership metadata' })
+      if (kind === 'empty') {
+        expect(await fs.readdir(path.dirname(filePath))).toEqual([])
+      } else {
+        expect(await fs.readFile(filePath, 'utf8')).toBe(
+          kind === 'partial' ? '{' : '',
+        )
+      }
+    },
+  )
 
   it('closes failed acquisitions and propagates unexpected open errors', async () => {
     const close = vi.fn(async () => {})
@@ -667,8 +506,7 @@ describe('owned file lease', () => {
           fileSystem: {
             ...nodeFileSystem,
             openExclusive,
-            readText: missing,
-            stat: missing,
+            lstat: missing,
           },
         },
       ),
@@ -682,42 +520,33 @@ describe('owned file lease', () => {
       const failure = Object.assign(new Error('storage failure'), {
         code: 'EIO',
       })
-      const close = vi.fn(async () => {})
-      const unlink = vi.fn(async () => {})
-      const stat = vi.fn(async () => ({ dev: 1, ino: 1, mtimeMs: 1, size: 0 }))
+      const filePath = await createLeasePath(tempDirs)
+      const handle = await nodeFileSystem.openExclusive(filePath)
+      const close = vi.spyOn(handle, 'close')
       if (phase === 'post-write-stat') {
-        stat.mockResolvedValueOnce({ dev: 1, ino: 1, mtimeMs: 1, size: 0 })
-        stat.mockRejectedValueOnce(failure)
+        const stats = await handle.stat({ bigint: true })
+        vi.spyOn(handle, 'stat')
+          .mockResolvedValueOnce(stats)
+          .mockRejectedValueOnce(failure)
+      } else {
+        vi.spyOn(handle, 'write').mockRejectedValueOnce(failure)
       }
-      const fileHandle = {
-        close,
-        stat,
-        truncate: async () => {},
-        write: async (_buffer: Buffer, _offset: number, length: number) => {
-          if (phase === 'write') {
-            throw failure
-          }
-          return { bytesWritten: length }
-        },
+      const fileSystem = {
+        ...nodeFileSystem,
+        openExclusive: async (file: string) =>
+          file === filePath ? handle : nodeFileSystem.openExclusive(file),
       }
       await expect(
         tryAcquireOwnedFileLease(
-          { filePath: 'lease.lock', invalidStaleMs: 100 },
-          {
-            fileSystem: {
-              ...nodeFileSystem,
-              openExclusive: async () => fileHandle as never,
-              stat: async () => ({ dev: 1, ino: 1, mtimeMs: 2, size: 100 }),
-              unlink,
-            },
-          },
+          { filePath, invalidStaleMs: 5000 },
+          { fileSystem },
         ),
       ).rejects.toMatchObject({
         name: 'OwnedFileLeaseOperationalError',
         cause: failure,
       })
       expect(close).toHaveBeenCalledOnce()
-      expect(unlink).toHaveBeenCalledWith('lease.lock')
+      expect(await fs.readdir(path.dirname(filePath))).toEqual([])
     },
   )
 
@@ -739,13 +568,13 @@ describe('owned file lease', () => {
     const failure = Object.assign(new Error('transient read error'), {
       code: 'EIO',
     })
-    const readText = vi
-      .fn(nodeFileSystem.readText)
+    const openRead = vi
+      .fn(nodeFileSystem.openRead)
       .mockRejectedValueOnce(failure)
     await expect(
       tryAcquireOwnedFileLease(
         { filePath: leasePath, invalidStaleMs: 100 },
-        { fileSystem: { ...nodeFileSystem, readText } },
+        { fileSystem: { ...nodeFileSystem, openRead } },
       ),
     ).rejects.toMatchObject({
       name: 'OwnedFileLeaseOperationalError',
@@ -767,7 +596,10 @@ describe('owned file lease', () => {
           process: createProcess(333, () => false),
           fileSystem: {
             ...nodeFileSystem,
-            unlink: async () => {
+            unlink: async (file) => {
+              if (file !== leasePath) {
+                return fs.unlink(file)
+              }
               throw failure
             },
           },
@@ -785,15 +617,15 @@ describe('owned file lease', () => {
     'closes without deleting when release ownership check %i cannot read metadata',
     async (failedCheck) => {
       const leasePath = await createLeasePath(tempDirs)
-      const readText = vi.fn(nodeFileSystem.readText)
+      const openRead = vi.fn(nodeFileSystem.openRead)
       const lease = await tryAcquireOwnedFileLease(
         { filePath: leasePath, invalidStaleMs: 100 },
-        { fileSystem: { ...nodeFileSystem, readText } },
+        { fileSystem: { ...nodeFileSystem, openRead } },
       )
       if (failedCheck === 2) {
-        readText.mockImplementationOnce(nodeFileSystem.readText)
+        openRead.mockImplementationOnce(nodeFileSystem.openRead)
       }
-      readText.mockRejectedValueOnce(
+      openRead.mockRejectedValueOnce(
         Object.assign(new Error('read denied'), { code: 'EACCES' }),
       )
       await expect(lease?.release()).resolves.toBe(false)
@@ -807,9 +639,9 @@ describe('owned file lease', () => {
   it('yields when a reclaimable file disappears during the final recheck', async () => {
     const leasePath = await createLeasePath(tempDirs)
     await fs.writeFile(leasePath, JSON.stringify({ pid: 222 }))
-    const readText = vi.fn(nodeFileSystem.readText)
-    readText.mockImplementationOnce(async (filePath) => {
-      const contents = await nodeFileSystem.readText(filePath)
+    const openRead = vi.fn(nodeFileSystem.openRead)
+    openRead.mockImplementationOnce(async (filePath) => {
+      const contents = await nodeFileSystem.openRead(filePath)
       await fs.unlink(filePath)
       return contents
     })
@@ -818,75 +650,47 @@ describe('owned file lease', () => {
         { filePath: leasePath, invalidStaleMs: 100 },
         {
           process: createProcess(333, () => false),
-          fileSystem: { ...nodeFileSystem, readText },
+          fileSystem: { ...nodeFileSystem, openRead },
         },
       ),
     ).resolves.toBe(true)
   })
 
   it('does not publish an acquisition whose ownership changed after writing', async () => {
-    const close = vi.fn(async () => {})
-    const unlink = vi.fn(async () => {})
-    const fileHandle = {
-      close,
-      stat: async () => ({ dev: 1, ino: 1, mtimeMs: 1, size: 0 }),
-      truncate: async () => {},
-      write: async (_buffer: Buffer, _offset: number, length: number) => ({
-        bytesWritten: length,
-      }),
-    }
-    const replacement = JSON.stringify({
-      schemaVersion: OWNED_FILE_LEASE_SCHEMA_VERSION,
-      ownerToken: 'replacement',
-      pid: 222,
-      createdAt: 1,
-      updatedAt: 1,
-    })
-    const fileSystem: FileSystemBoundary = {
+    const filePath = await createLeasePath(tempDirs)
+    const handle = await nodeFileSystem.openExclusive(filePath)
+    const close = vi.spyOn(handle, 'close')
+    const fileSystem = {
       ...nodeFileSystem,
-      openExclusive: async () => fileHandle as never,
-      readText: async () => replacement,
-      stat: async () => ({ dev: 1, ino: 1, mtimeMs: 1, size: 0 }),
-      unlink,
+      openExclusive: async () => handle,
+      async openRead(file: string) {
+        await fs.writeFile(file, '{"pid":222}')
+        return nodeFileSystem.openRead(file)
+      },
     }
-
-    await expect(
-      tryAcquireOwnedFileLease(
-        { filePath: 'lease.lock', invalidStaleMs: 100 },
-        { fileSystem, randomId: () => 'original' },
+    expect(
+      await tryAcquireOwnedFileLease(
+        { filePath, invalidStaleMs: 5000 },
+        { fileSystem },
       ),
-    ).resolves.toBeUndefined()
+    ).toBeUndefined()
     expect(close).toHaveBeenCalledOnce()
-    expect(unlink).not.toHaveBeenCalled()
+    expect(await fs.readFile(filePath, 'utf8')).toBe('{"pid":222}')
   })
 
   it('settles release safely when unlinking the owned path fails', async () => {
-    const contents = JSON.stringify({
-      schemaVersion: OWNED_FILE_LEASE_SCHEMA_VERSION,
-      ownerToken: 'owner-token',
-      pid: 12345,
-      createdAt: 1,
-      updatedAt: 1,
-    })
-    const fileSystem: FileSystemBoundary = {
+    const filePath = await createLeasePath(tempDirs)
+    const fileSystem = {
       ...nodeFileSystem,
-      readText: async () => contents,
-      stat: async () => ({ dev: 1, ino: 1, mtimeMs: 1, size: 1 }),
-      unlink: async () => {
+      async unlink() {
         throw new Error('busy')
       },
     }
-    const lease = new OwnedFileLease({
-      createdAt: 1,
-      fileHandle: { close: async () => {} } as never,
-      fileIdentity: { dev: 1, ino: 1, mtimeMs: 1, size: 1 },
-      filePath: 'lease.lock',
-      fileSystem,
-      ownerToken: 'owner-token',
-      pid: 12345,
-    })
-
-    await expect(lease.release()).resolves.toBe(false)
+    const lease = await tryAcquireOwnedFileLease(
+      { filePath, invalidStaleMs: 5000 },
+      { fileSystem },
+    )
+    expect(await lease?.release()).toBe(false)
   })
 
   it('parses only complete v1 metadata while recognizing legacy PID locks', () => {

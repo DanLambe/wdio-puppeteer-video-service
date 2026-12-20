@@ -1,6 +1,8 @@
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   type ClockBoundary,
@@ -15,16 +17,20 @@ import {
   type DeferredEncoderOptions,
   resolveDeferredEncodeBudgetMs,
 } from '../../src/service/deferred-encode.js'
+import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
 import {
   FfmpegProcessRegistry,
   type FfmpegRunResult,
   type RunFfmpegOptions,
+  runFfmpeg as runSupervisedFfmpeg,
 } from '../../src/service/ffmpeg-runner.js'
 import { FfmpegRuntime } from '../../src/service/ffmpeg-runtime.js'
 import type { ServiceLogger } from '../../src/service/logging.js'
 import { resolveServiceConfiguration } from '../../src/service/options.js'
 import type { PostProcessSlotScheduler } from '../../src/service/recording-slots.js'
+import { recoverOrphanedSpools } from '../../src/service/spool-recovery.js'
 import { createControlledClock } from '../utils/controlled-clock.js'
+import { spoolName } from '../utils/spool-fixtures.js'
 
 const SETTINGS = {
   canvas: { height: 600, width: 800 },
@@ -59,7 +65,7 @@ const spooled = async (
     outputDir,
     '.wdio-video-spool',
     'run',
-    `checkout_part${part.toString()}.uuid.mkv`,
+    spoolName('checkout', part, part),
   )
   await fs.mkdir(path.dirname(spoolPath), { recursive: true })
   await fs.writeFile(spoolPath, `frames of part ${part.toString()}`)
@@ -332,7 +338,7 @@ describe('deferred encoder', () => {
     expect(ffmpeg.admissions).toEqual([{ waitMs: 900 }])
   })
 
-  it('retries a spawn failure once, then keeps the frames', async () => {
+  it('keeps the frames and original message without retrying a missing binary', async () => {
     const ffmpeg = createFfmpeg([
       async () => ({
         kind: 'spawn-failed',
@@ -344,7 +350,7 @@ describe('deferred encoder', () => {
 
     const [result] = await encoder.encodeAll([held], 2)
 
-    expect(ffmpeg.runs).toHaveLength(2)
+    expect(ffmpeg.runs).toHaveLength(1)
     expect(result?.outcome).toMatchObject({
       failure: expect.stringContaining(
         'could not be encoded: FFmpeg could not encode the frame spool: FFmpeg failed to start: ENOENT.',
@@ -404,6 +410,53 @@ describe('deferred encoder', () => {
     })
     expect(await exists(held.segment.recordingPath)).toBe(false)
   })
+
+  it.each(['', 'unfinished'])(
+    'never moves, retries or publishes a spool with an unconfirmed close (%j)',
+    async (bytes) => {
+      const ffmpeg = createFfmpeg([
+        async (outputPath) => {
+          await fs.writeFile(outputPath, bytes)
+          throw new FfmpegCloseUnconfirmedError('spool encode')
+        },
+      ])
+      const held = await spooled(1)
+      const stat = vi.fn(nodeFileSystem.stat)
+      const unlink = vi.fn(nodeFileSystem.unlink)
+      const { encoder } = createEncoder(ffmpeg.port, {
+        fileSystem: { stat, unlink },
+      })
+      const [result] = await encoder.encodeAll([held], 2)
+      expect(ffmpeg.runs).toHaveLength(1)
+      expect(stat).not.toHaveBeenCalled()
+      expect(unlink).not.toHaveBeenCalled()
+      expect(result?.outcome).toEqual({
+        kind: 'kept',
+        failure: expect.stringContaining(held.spool.path),
+      })
+      expect(result?.outcome).toMatchObject({
+        failure: expect.stringContaining(held.segment.recordingPath),
+      })
+      const peer = await spooled(2)
+      const recovery = await recoverOrphanedSpools({
+        outputDir,
+        runId: 'run',
+        log: vi.fn(),
+      })
+      expect(recovery?.left).toEqual([
+        {
+          path: held.spool.path,
+          reason: expect.stringMatching(/confirm close/),
+        },
+      ])
+      expect(recovery?.recovered).toEqual([
+        path.join(outputDir, 'checkout_part2.frames.mkv'),
+      ])
+      expect(await exists(peer.spool.path)).toBe(false)
+      expect(await exists(held.spool.path)).toBe(true)
+      expect(await fs.readFile(held.segment.recordingPath, 'utf8')).toBe(bytes)
+    },
+  )
 
   it('keeps partial output as unclean media and the frames, without a retry', async () => {
     const ffmpeg = createFfmpeg([
@@ -721,6 +774,69 @@ describe('deferred encoder over the real FFmpeg runtime', () => {
     })
     return { release, runFfmpeg, runtime }
   }
+
+  it.each(['EAGAIN', 'EMFILE', 'ENFILE'])(
+    'spawns a second child after %s and leaves the runtime ready',
+    async (code) => {
+      const { runFfmpeg, runtime, release } = createRuntime(async () => true)
+      await runtime.ensureReady()
+      const held = await spooled(1)
+      const spawnProcess = vi.fn(() => {
+        const child = Object.assign(new EventEmitter(), { kill: () => true })
+        queueMicrotask(() => child.emit('close', 0))
+        return child
+      })
+      spawnProcess.mockImplementationOnce(() => {
+        throw Object.assign(new Error(`spawn ${code}`), { code })
+      })
+      runFfmpeg.mockImplementation(async (options) => {
+        const success = await runSupervisedFfmpeg(options, { spawnProcess })
+        if (success) {
+          await fs.writeFile(held.segment.recordingPath, 'vp9')
+        }
+        return success
+      })
+      const { encoder } = createEncoder(runtime)
+      const [result] = await encoder.encodeAll([held], 2)
+      expect(spawnProcess).toHaveBeenCalledTimes(2)
+      expect(release).toHaveBeenCalledTimes(2)
+      expect(result?.outcome.kind).toBe('encoded')
+      await expect(runtime.ensureReady()).resolves.toBe(true)
+    },
+  )
+
+  it('keeps original frames on zero exit with error output outside the diagnostic tail', async () => {
+    const { runFfmpeg, runtime } = createRuntime(async () => true)
+    await runtime.ensureReady()
+    const held = await spooled(1)
+    runFfmpeg.mockImplementation(async (options) => {
+      await fs.writeFile(held.segment.recordingPath, 'incomplete')
+      const child = Object.assign(new EventEmitter(), {
+        kill: () => true,
+        stderr: new PassThrough(),
+      })
+      const finished = runSupervisedFfmpeg(options, {
+        spawnProcess: () => child,
+      })
+      child.stderr.write('Invalid PNG signature')
+      child.stderr.write(' '.repeat(40_000))
+      child.emit('close', 0)
+      return finished
+    })
+    const { encoder } = createEncoder(runtime)
+    const [result] = await encoder.encodeAll([held], 2)
+    expect(runFfmpeg).toHaveBeenCalledOnce()
+    expect(result?.outcome).toMatchObject({
+      kind: 'kept',
+      partial: { recordingPath: held.segment.recordingPath },
+    })
+    expect(
+      await fs.readFile(
+        path.join(outputDir, 'checkout_part1.frames.mkv'),
+        'utf8',
+      ),
+    ).toBe('frames of part 1')
+  })
 
   it('starts no process for a slot granted after the budget ran out, and releases it unused', async () => {
     const grant = Promise.withResolvers<boolean>()

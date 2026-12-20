@@ -1,14 +1,34 @@
 import { randomUUID } from 'node:crypto'
+import type { BigIntStats } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
 import {
   type ClockBoundary,
-  type FileStatsBoundary,
   type FileSystemBoundary,
   nodeFileSystem,
   nodeProcess,
   type ProcessBoundary,
   systemClock,
 } from './boundaries.js'
+import {
+  type FileIdentity,
+  hasReachedLeaseAge,
+  isTransientLeaseFileError,
+  type LeaseSnapshot,
+  matchesIdentity,
+  OwnedFileLeaseOperationalError,
+  readLeaseSnapshot,
+} from './lease-files.js'
+import {
+  type LeaseEnvironment,
+  removeLeaseFile,
+  retryLeaseIO,
+  withLeaseGuard,
+} from './lease-guard.js'
+
+export {
+  isTransientLeaseFileError,
+  OwnedFileLeaseOperationalError,
+} from './lease-files.js'
 
 export const OWNED_FILE_LEASE_SCHEMA_VERSION = 1 as const
 
@@ -46,59 +66,15 @@ export interface TryAcquireOwnedFileLeaseOptions<TPayload> {
   readonly payload?: TPayload
 }
 
-interface FileIdentity {
-  readonly birthtimeMs?: number
-  readonly dev?: number
-  readonly ino?: number
-  readonly mtimeMs: number
-  readonly size?: number
-}
-
+type RecoveryOptions = Omit<TryAcquireOwnedFileLeaseOptions<unknown>, 'payload'>
 const ignoreFileError = (): undefined => undefined
-const isMissingFileError = (error: unknown): boolean => {
-  return (error as NodeJS.ErrnoException).code === 'ENOENT'
-}
-
-export class OwnedFileLeaseOperationalError extends Error {
-  readonly filePath: string
-  readonly operation: string
-
-  constructor(filePath: string, operation: string, cause?: unknown) {
-    super(
-      `[WdioPuppeteerVideoService] Failed to ${operation} for owned-file lease ${filePath}.`,
-      cause === undefined ? undefined : { cause },
-    )
-    this.name = 'OwnedFileLeaseOperationalError'
-    this.filePath = filePath
-    this.operation = operation
-  }
-}
-
-/**
- * Distinguishes a momentary filesystem refusal from a real fault. Antivirus
- * scanners, indexers, and descriptor shortages hold a lease file open for a
- * moment; callers that already poll should treat that as contention instead of
- * failing on the first attempt. Windows reports a sharing violation as `EPERM`,
- * which is a permanent condition everywhere else.
- */
-export const isTransientLeaseFileError = (
-  error: unknown,
-  platform: NodeJS.Platform,
-): boolean => {
-  const cause =
-    error instanceof OwnedFileLeaseOperationalError ? error.cause : error
-  if (!(cause instanceof Error)) {
-    return false
-  }
-  const code = (cause as NodeJS.ErrnoException).code
-  return (
-    code === 'EBUSY' ||
-    code === 'EAGAIN' ||
-    code === 'EMFILE' ||
-    code === 'ENFILE' ||
-    (platform === 'win32' && code === 'EPERM')
-  )
-}
+const environment = (
+  dependencies: OwnedFileLeaseDependencies,
+): LeaseEnvironment => ({
+  clock: dependencies.clock ?? systemClock,
+  fileSystem: dependencies.fileSystem ?? nodeFileSystem,
+  process: dependencies.process ?? nodeProcess,
+})
 
 export class OwnedFileLease {
   readonly createdAt: number
@@ -107,7 +83,7 @@ export class OwnedFileLease {
   readonly pid: number
   private readonly fileHandle: FileHandle
   private readonly fileIdentity: FileIdentity
-  private readonly fileSystem: FileSystemBoundary
+  private readonly env: LeaseEnvironment
   private releaseTask: Promise<boolean> | undefined
   private released = false
 
@@ -116,7 +92,7 @@ export class OwnedFileLease {
     fileHandle: FileHandle
     fileIdentity: FileIdentity
     filePath: string
-    fileSystem: FileSystemBoundary
+    env: LeaseEnvironment
     ownerToken: string
     pid: number
   }) {
@@ -124,7 +100,7 @@ export class OwnedFileLease {
     this.fileHandle = options.fileHandle
     this.fileIdentity = options.fileIdentity
     this.filePath = options.filePath
-    this.fileSystem = options.fileSystem
+    this.env = options.env
     this.ownerToken = options.ownerToken
     this.pid = options.pid
   }
@@ -139,26 +115,23 @@ export class OwnedFileLease {
   }
 
   private async releaseNow(): Promise<boolean> {
-    const ownedBeforeClose = await this.matchesCurrentFile().catch(() => false)
+    const stillOwned = () =>
+      retryLeaseIO(this.env, 'inspect', () => this.matchesCurrentFile()).catch(
+        () => false,
+      )
+    const ownedBeforeClose = await stillOwned()
     this.released = true
     await this.fileHandle.close().catch(ignoreFileError)
-    if (
-      !ownedBeforeClose ||
-      !(await this.matchesCurrentFile().catch(() => false))
-    ) {
+    if (!ownedBeforeClose) {
       return false
     }
-
-    try {
-      await this.fileSystem.unlink(this.filePath)
-    } catch {
-      return false
-    }
-    return !(await this.fileSystem.stat(this.filePath).catch(ignoreFileError))
+    return removeLeaseFile(this.filePath, this.env, stillOwned).catch(
+      () => false,
+    )
   }
 
   private async matchesCurrentFile(): Promise<boolean> {
-    const snapshot = await readLeaseSnapshot(this.filePath, this.fileSystem)
+    const snapshot = await readLeaseSnapshot(this.filePath, this.env.fileSystem)
     if (!snapshot) {
       return false
     }
@@ -167,7 +140,8 @@ export class OwnedFileLease {
     return (
       metadata?.format === 'v1' &&
       metadata.ownerToken === this.ownerToken &&
-      isSameFile(this.fileIdentity, snapshot.stats)
+      metadata.pid === this.pid &&
+      matchesIdentity(this.fileIdentity, snapshot.stats, true)
     )
   }
 }
@@ -176,19 +150,17 @@ export const tryAcquireOwnedFileLease = async <TPayload>(
   options: TryAcquireOwnedFileLeaseOptions<TPayload>,
   dependencies: OwnedFileLeaseDependencies = {},
 ): Promise<OwnedFileLease | undefined> => {
-  const clock = dependencies.clock ?? systemClock
-  const fileSystem = dependencies.fileSystem ?? nodeFileSystem
-  const processBoundary = dependencies.process ?? nodeProcess
-  const randomId = dependencies.randomId ?? randomUUID
-
-  const fileHandle = await openLeaseCandidate(options, dependencies, fileSystem)
+  const env = environment(dependencies)
+  const { clock } = env
+  const openedAt = clock.now()
+  const fileHandle = await openLeaseCandidate(options, env)
   if (!fileHandle) {
     return undefined
   }
 
-  let candidateIdentity: FileIdentity
+  let candidate: BigIntStats
   try {
-    candidateIdentity = await readFileHandleIdentity(fileHandle)
+    candidate = await fileHandle.stat({ bigint: true })
   } catch (error) {
     await fileHandle.close().catch(ignoreFileError)
     throw new OwnedFileLeaseOperationalError(
@@ -199,83 +171,152 @@ export const tryAcquireOwnedFileLease = async <TPayload>(
   }
 
   const createdAt = clock.now()
-  const ownerToken = randomId()
-  const metadata = createLeaseMetadata({
-    createdAt,
-    ownerToken,
-    payload: options.payload,
-    pid: processBoundary.pid,
-    updatedAt: createdAt,
-  })
-  try {
-    await writeLeaseMetadata(fileHandle, metadata)
-  } catch (error) {
-    await discardLeaseCandidate(
-      options.filePath,
-      fileHandle,
-      candidateIdentity,
-      fileSystem,
-    )
-    throw new OwnedFileLeaseOperationalError(
-      options.filePath,
-      'write ownership metadata',
-      error,
-    )
-  }
-
-  let fileIdentity: FileIdentity
-  try {
-    fileIdentity = await readFileHandleIdentity(fileHandle)
-  } catch (error) {
-    await discardLeaseCandidate(
-      options.filePath,
-      fileHandle,
-      candidateIdentity,
-      fileSystem,
-    )
-    throw new OwnedFileLeaseOperationalError(
-      options.filePath,
-      'verify written ownership metadata',
-      error,
-    )
-  }
-
+  const ownerToken = (dependencies.randomId ?? randomUUID)()
   const lease = new OwnedFileLease({
     createdAt,
     fileHandle,
-    fileIdentity,
+    fileIdentity: candidate,
     filePath: options.filePath,
-    fileSystem,
+    env,
     ownerToken,
-    pid: processBoundary.pid,
+    pid: env.process.pid,
   })
-  let owned: boolean
+  let operation = 'write ownership metadata'
   try {
-    owned = await lease.isOwner()
+    await writeLeaseMetadata(
+      fileHandle,
+      createLeaseMetadata({
+        createdAt,
+        ownerToken,
+        payload: options.payload,
+        pid: env.process.pid,
+        updatedAt: createdAt,
+      }),
+    )
+    operation = 'verify written ownership metadata'
+    const written = await fileHandle.stat({ bigint: true })
+    if (written.dev !== candidate.dev || written.ino !== candidate.ino) {
+      throw new Error('The exclusive lease handle changed identity.')
+    }
+    const now = clock.now()
+    const threshold = Math.floor(options.invalidStaleMs / 2)
+    const stalled =
+      now - openedAt >= threshold ||
+      hasReachedLeaseAge(candidate, now, threshold)
+    const owned = stalled
+      ? await fenceStalledWriter(options, env, lease, fileHandle)
+      : await lease.isOwner()
+    if (owned) {
+      return lease
+    }
   } catch (error) {
-    await lease.release()
-    throw error
+    await discardLeaseCandidate(options, env, fileHandle, candidate, ownerToken)
+    if (error instanceof OwnedFileLeaseOperationalError) {
+      throw error
+    }
+    throw new OwnedFileLeaseOperationalError(options.filePath, operation, error)
   }
-  if (!owned) {
-    await lease.release()
-    return undefined
+  // Never unlink a path that a reclaimer or its successor may now own.
+  await fileHandle.close().catch(ignoreFileError)
+  return undefined
+}
+
+// A reclaimer may already have verified a stalled writer's empty file and
+// paused just before unlink. Serialize the writer's final check with that unlink.
+const fenceStalledWriter = async (
+  options: RecoveryOptions,
+  env: LeaseEnvironment,
+  lease: OwnedFileLease,
+  handle: FileHandle,
+): Promise<boolean> => {
+  const deadline = env.clock.now() + options.invalidStaleMs
+  const pollMs = 25
+  for (let elapsed = 0; elapsed <= options.invalidStaleMs; elapsed += pollMs) {
+    try {
+      if (!(await lease.isOwner())) {
+        return false
+      }
+      const owned = await withLeaseGuard(options, env, () => lease.isOwner())
+      if (owned !== undefined) {
+        return owned
+      }
+    } catch (error) {
+      if (!isTransientLeaseFileError(error, env.process.platform)) {
+        throw error
+      }
+    }
+    const remaining = Math.min(
+      deadline - env.clock.now(),
+      options.invalidStaleMs - elapsed,
+    )
+    if (remaining <= 0) {
+      break
+    }
+    await env.clock.delay(Math.min(pollMs, remaining))
   }
-  return lease
+  // The candidate never became a lease. Leaving our live PID here would
+  // block every retry until this process exits. Invalidate only our own
+  // still-open file, never a successor that now occupies the path.
+  if (await lease.isOwner()) {
+    await handle.truncate(0)
+  }
+  return false
+}
+
+const discardLeaseCandidate = async (
+  options: RecoveryOptions,
+  env: LeaseEnvironment,
+  handle: FileHandle,
+  identity: FileIdentity,
+  ownerToken: string,
+): Promise<void> => {
+  // Keep the handle open through the comparison to prevent inode recycling.
+  let closed = false
+  // A failed acquisition has no caller to release it. Clear our live PID
+  // through the exclusive handle even if guard publication or unlink fails.
+  let invalidate = true
+  const closeCandidate = async (): Promise<void> => {
+    if (invalidate) {
+      await handle.truncate(0).catch(ignoreFileError)
+    }
+    await handle.close()
+    closed = true
+  }
+  try {
+    await withLeaseGuard(options, env, async () => {
+      const current = await readLeaseSnapshot(options.filePath, env.fileSystem)
+      const tokenMatches =
+        current !== undefined &&
+        parseOwnedFileLeaseMetadata(current.contents)?.ownerToken === ownerToken
+      if (
+        !current ||
+        !matchesIdentity(identity, current.stats, tokenMatches) ||
+        (current.contents !== '' && !tokenMatches)
+      ) {
+        // Preserve partial or replaced metadata we cannot identify as ours.
+        invalidate = false
+        return
+      }
+      await closeCandidate()
+      await removeLeaseFile(options.filePath, env)
+    }).catch(ignoreFileError)
+  } finally {
+    if (!closed) {
+      await closeCandidate().catch(ignoreFileError)
+    }
+  }
 }
 
 const openLeaseCandidate = async (
-  options: Pick<
-    TryAcquireOwnedFileLeaseOptions<unknown>,
-    'filePath' | 'invalidStaleMs' | 'onReclaimed'
-  >,
-  dependencies: OwnedFileLeaseDependencies,
-  fileSystem: FileSystemBoundary,
+  options: RecoveryOptions,
+  env: LeaseEnvironment,
 ): Promise<FileHandle | undefined> => {
+  const { fileSystem } = env
   const candidate = await openLeaseCandidateOnce(options.filePath, fileSystem)
   if (candidate) {
     return candidate
   }
-  if (!(await cleanupStaleOwnedFileLease(options, dependencies))) {
+  if (!(await cleanupStaleOwnedFileLease(options, env))) {
     return undefined
   }
   // A peer can win after reclamation. Yield to the caller's contention policy.
@@ -300,78 +341,65 @@ const openLeaseCandidateOnce = async (
   }
 }
 
-const readLeaseSnapshot = async (
-  filePath: string,
-  fileSystem: FileSystemBoundary,
-): Promise<{ contents: string; stats: FileStatsBoundary } | undefined> => {
-  const [contents, stats] = await Promise.allSettled([
-    fileSystem.readText(filePath),
-    fileSystem.stat(filePath),
-  ])
-  for (const result of [contents, stats]) {
-    if (result.status === 'rejected' && !isMissingFileError(result.reason)) {
-      throw new OwnedFileLeaseOperationalError(
-        filePath,
-        'inspect existing lease metadata',
-        result.reason,
-      )
-    }
+const reclaimable = (
+  snapshot: LeaseSnapshot,
+  invalidStaleMs: number,
+  env: LeaseEnvironment,
+): boolean => {
+  const metadata = parseOwnedFileLeaseMetadata(snapshot.contents)
+  if (metadata) {
+    return !env.process.isAlive(metadata.pid)
   }
-  if (contents.status === 'rejected' || stats.status === 'rejected') {
-    return undefined
-  }
-  return { contents: contents.value, stats: stats.value }
+  return hasReachedLeaseAge(snapshot.stats, env.clock.now(), invalidStaleMs)
 }
 
 export const cleanupStaleOwnedFileLease = async (
-  options: {
-    readonly filePath: string
-    readonly invalidStaleMs: number
-    readonly onReclaimed?: (
-      metadata: ParsedOwnedFileLeaseMetadata | undefined,
-    ) => Promise<void>
-  },
+  options: RecoveryOptions,
   dependencies: OwnedFileLeaseDependencies = {},
 ): Promise<boolean> => {
-  const clock = dependencies.clock ?? systemClock
-  const fileSystem = dependencies.fileSystem ?? nodeFileSystem
-  const processBoundary = dependencies.process ?? nodeProcess
-  const snapshot = await readLeaseSnapshot(options.filePath, fileSystem)
-  if (!snapshot) {
+  const env = environment(dependencies)
+  const { filePath, invalidStaleMs } = options
+  const initial = await readLeaseSnapshot(filePath, env.fileSystem)
+  if (!initial) {
     return true
   }
-  const { contents, stats } = snapshot
-
-  const metadata = parseOwnedFileLeaseMetadata(contents)
-  if (metadata && processBoundary.isAlive(metadata.pid)) {
-    return false
-  }
-  if (!metadata && clock.now() - stats.mtimeMs < options.invalidStaleMs) {
+  if (!reclaimable(initial, invalidStaleMs, env)) {
     return false
   }
 
-  const current = await readLeaseSnapshot(options.filePath, fileSystem)
-  if (!current) {
-    return true
-  }
-  if (current.contents !== contents || !isSameFile(stats, current.stats)) {
-    return false
-  }
-
-  try {
-    await fileSystem.unlink(options.filePath)
-  } catch (error) {
-    if (isMissingFileError(error)) {
+  const reclaimed = await withLeaseGuard(options, env, async () => {
+    const current = await readLeaseSnapshot(filePath, env.fileSystem)
+    if (!current) {
       return true
     }
-    throw new OwnedFileLeaseOperationalError(
-      options.filePath,
-      'remove a reclaimable lease',
-      error,
-    )
-  }
-  await options.onReclaimed?.(metadata)
-  return true
+    const metadata = parseOwnedFileLeaseMetadata(current.contents)
+    if (
+      current.contents !== initial.contents ||
+      !matchesIdentity(
+        initial.stats,
+        current.stats,
+        metadata?.ownerToken !== undefined,
+      ) ||
+      !reclaimable(current, invalidStaleMs, env)
+    ) {
+      return false
+    }
+    let removed: boolean
+    try {
+      removed = await removeLeaseFile(filePath, env)
+    } catch (error) {
+      throw new OwnedFileLeaseOperationalError(
+        filePath,
+        'remove a reclaimable lease',
+        error,
+      )
+    }
+    if (removed) {
+      await options.onReclaimed?.(metadata)
+    }
+    return true
+  })
+  return reclaimed ?? false
 }
 
 export const parseOwnedFileLeaseMetadata = (
@@ -480,56 +508,6 @@ const writeLeaseMetadata = async (
     }
     offset += result.bytesWritten
   }
-}
-
-const readFileHandleIdentity = async (
-  fileHandle: FileHandle,
-): Promise<FileIdentity> => {
-  const stats = await fileHandle.stat()
-  return {
-    birthtimeMs: stats.birthtimeMs,
-    dev: stats.dev,
-    ino: stats.ino,
-    mtimeMs: stats.mtimeMs,
-    size: stats.size,
-  }
-}
-
-const discardLeaseCandidate = async (
-  filePath: string,
-  fileHandle: FileHandle,
-  identity: FileIdentity,
-  fileSystem: FileSystemBoundary,
-): Promise<void> => {
-  await fileHandle.close().catch(ignoreFileError)
-  const currentStats = await fileSystem.stat(filePath).catch(ignoreFileError)
-  if (!currentStats || !isSameFile(identity, currentStats)) {
-    return
-  }
-  await fileSystem.unlink(filePath).catch(ignoreFileError)
-}
-
-const isSameFile = (
-  expected: FileIdentity | FileStatsBoundary,
-  current: FileIdentity | FileStatsBoundary,
-): boolean => {
-  if (
-    expected.dev !== undefined &&
-    current.dev !== undefined &&
-    expected.ino !== undefined &&
-    current.ino !== undefined
-  ) {
-    return expected.dev === current.dev && expected.ino === current.ino
-  }
-  if (expected.birthtimeMs !== undefined && current.birthtimeMs !== undefined) {
-    return expected.birthtimeMs === current.birthtimeMs
-  }
-  return (
-    expected.mtimeMs === current.mtimeMs &&
-    (expected.size === undefined ||
-      current.size === undefined ||
-      expected.size === current.size)
-  )
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => {

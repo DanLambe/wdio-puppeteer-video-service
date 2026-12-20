@@ -10,6 +10,10 @@ vi.mock('node:child_process', () => ({
 
 import { FFMPEG_TERMINATION_GRACE_MS } from '../../src/service/constants.js'
 import {
+  FFMPEG_CLOSE_TIMEOUT_MS,
+  FfmpegCloseUnconfirmedError,
+} from '../../src/service/ffmpeg-outcome.js'
+import {
   FfmpegProcessRegistry,
   type RunFfmpegOptions,
   runFfmpeg,
@@ -80,7 +84,10 @@ describe('ffmpeg runner process handling', () => {
     const harness = createRunnerHarness()
 
     const resultPromise = harness.run(process)
-    process.emit('error', new Error('spawn failed'))
+    process.emit(
+      'error',
+      Object.assign(new Error('spawn failed'), { code: 'ENOENT' }),
+    )
     process.emit('close', 1)
 
     await expect(resultPromise).resolves.toBe(false)
@@ -109,7 +116,9 @@ describe('ffmpeg runner process handling', () => {
         },
         {
           spawnProcess: () => {
-            throw new Error('synchronous spawn failure')
+            throw Object.assign(new Error('synchronous spawn failure'), {
+              code: 'EACCES',
+            })
           },
         },
       ),
@@ -122,6 +131,41 @@ describe('ffmpeg runner process handling', () => {
       'warn',
       expect.stringContaining('synchronous spawn failure'),
     )
+  })
+
+  it.each(['EAGAIN', 'EMFILE', 'ENFILE', 'EPERM', 'UNKNOWN'])(
+    'keeps FFmpeg available after %s and reports the original failure',
+    async (code) => {
+      const process = new FakeFfmpegProcess()
+      const onResult = vi.fn()
+      const harness = createRunnerHarness(0, { onResult })
+      const failure = Object.assign(new Error('resource failure'), { code })
+      const result = harness.run(process)
+      process.emit('error', failure)
+      process.emit('close', 1)
+      await expect(result).resolves.toBe(false)
+      expect(onResult.mock.calls[0]?.[0].error).toBe(failure)
+      expect(harness.markUnavailable).not.toHaveBeenCalled()
+      expect(harness.warnMissing).not.toHaveBeenCalled()
+    },
+  )
+
+  it('rejects error-only stderr even when the retained tail is blank and FFmpeg exits zero', async () => {
+    const process = new FakeFfmpegProcess()
+    const onResult = vi.fn()
+    const harness = createRunnerHarness(0, { errorOnly: true, onResult })
+    const result = harness.run(process)
+    process.stderr?.write('Invalid PNG signature')
+    process.stderr?.write(' '.repeat(40_000))
+    process.emit('close', 0)
+    await expect(result).resolves.toBe(false)
+    expect(onResult).toHaveBeenCalledExactlyOnceWith({
+      code: 0,
+      diagnostic: '',
+      kind: 'exited',
+      signal: null,
+      stderrError: true,
+    })
   })
 
   it('includes captured stderr when ffmpeg exits nonzero', async () => {
@@ -218,17 +262,25 @@ describe('ffmpeg runner process handling', () => {
     }
   })
 
-  it('force-kills a timed out process that does not close', async () => {
+  it('waits for close after force-kill and ignores an error emitted by kill', async () => {
     vi.useFakeTimers()
     try {
       const process = new FakeFfmpegProcess()
-      const harness = createRunnerHarness(25)
+      const onResult = vi.fn()
+      const harness = createRunnerHarness(25, { onResult })
 
       const resultPromise = harness.run(process)
       await vi.advanceTimersByTimeAsync(25 + FFMPEG_TERMINATION_GRACE_MS)
-
+      process.emit('error', new Error('kill failed'))
+      await vi.advanceTimersByTimeAsync(FFMPEG_CLOSE_TIMEOUT_MS - 1)
+      expect(onResult).not.toHaveBeenCalled()
+      process.emit('close', null, 'SIGKILL')
       await expect(resultPromise).resolves.toBe(false)
       expect(process.kill.mock.calls).toEqual([['SIGTERM'], ['SIGKILL']])
+      expect(onResult).toHaveBeenCalledExactlyOnceWith({
+        kind: 'stopped',
+        reason: 'timeout',
+      })
     } finally {
       vi.useRealTimers()
     }
@@ -278,9 +330,18 @@ describe('ffmpeg runner process handling', () => {
       },
     )
 
-    await vi.advanceTimersByTimeAsync(10 + FFMPEG_TERMINATION_GRACE_MS)
-
-    await expect(resultPromise).resolves.toBe(false)
+    const failed = expect(resultPromise).rejects.toBeInstanceOf(
+      FfmpegCloseUnconfirmedError,
+    )
+    await vi.advanceTimersByTimeAsync(
+      10 + FFMPEG_TERMINATION_GRACE_MS + FFMPEG_CLOSE_TIMEOUT_MS,
+    )
+    await failed
+    expect(process.unref).toHaveBeenCalledOnce()
+    expect(process.stderr?.destroyed).toBe(true)
+    expect(process.stderr?.listenerCount('data')).toBe(0)
+    expect(process.listenerCount('close')).toBe(0)
+    process.emit('error', new Error('late kill error'))
     expect(terminateProcessTree.mock.calls).toEqual([
       [process, false],
       [process, true],
@@ -387,7 +448,13 @@ describe('ffmpeg runner results', () => {
     const failed = runWithResult(undefined)
     await expect(failed.result).resolves.toBe(false)
     expect(failed.onResult.mock.calls).toEqual([
-      [{ kind: 'spawn-failed', message: 'FFmpeg failed to start: ENOENT' }],
+      [
+        {
+          kind: 'spawn-failed',
+          message: 'FFmpeg failed to start: ENOENT',
+          error: expect.any(Error),
+        },
+      ],
     ])
 
     const unavailable = runWithResult(new FakeFfmpegProcess(), {
@@ -432,6 +499,19 @@ describe('ffmpeg runner results', () => {
     expect(registry.size).toBe(0)
   })
 
+  it('waits for termination after an error on a running PID', async () => {
+    const process = new FakeFfmpegProcess()
+    process.pid = 123
+    const run = runWithResult(process)
+    process.emit('error', new Error('IPC failed'))
+    expect(run.onResult).not.toHaveBeenCalled()
+    await expect(run.result).resolves.toBe(false)
+    expect(run.onResult).toHaveBeenCalledExactlyOnceWith({
+      kind: 'stopped',
+      reason: 'cancelled',
+    })
+  })
+
   it('tells its own timeout from a shutdown', async () => {
     vi.useFakeTimers()
     const timedOut = runWithResult(new FakeFfmpegProcess(), { timeoutMs: 10 })
@@ -452,8 +532,11 @@ describe('ffmpeg runner results', () => {
   })
 
   it('reports a stopped process whose error follows the stop', async () => {
+    vi.useFakeTimers()
     const controller = new AbortController()
     const process = new FakeFfmpegProcess()
+    const stderr = process.stderr as PassThrough
+    vi.spyOn(stderr, 'destroy').mockReturnValue(stderr)
     const onResult = vi.fn()
     const result = runFfmpeg(
       {
@@ -476,10 +559,22 @@ describe('ffmpeg runner results', () => {
       },
     )
     controller.abort()
-
-    await expect(result).resolves.toBe(false)
+    const failed = expect(result).rejects.toBeInstanceOf(
+      FfmpegCloseUnconfirmedError,
+    )
+    await vi.advanceTimersByTimeAsync(
+      FFMPEG_TERMINATION_GRACE_MS + FFMPEG_CLOSE_TIMEOUT_MS,
+    )
+    await failed
+    expect(stderr.destroy).toHaveBeenCalledOnce()
+    expect(() =>
+      stderr.emit('error', new Error('late pipe failure')),
+    ).not.toThrow()
+    stderr.emit('close')
+    expect(stderr.listenerCount('error')).toBe(0)
+    process.emit('close', 0)
     expect(onResult.mock.calls).toEqual([
-      [{ kind: 'stopped', reason: 'cancelled' }],
+      [{ kind: 'stopped', reason: 'cancelled', closeUnconfirmed: true }],
     ])
   })
 })

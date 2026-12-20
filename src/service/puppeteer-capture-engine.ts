@@ -20,6 +20,7 @@ import {
   SEGMENT_SWITCH_DELAY_MS,
   WINDOW_SEGMENT_COMMANDS,
 } from './constants.js'
+import { isFfmpegCloseUnconfirmed } from './ffmpeg-outcome.js'
 import { removeFileWithRetry } from './file-removal.js'
 import type { ScreencastSpool } from './frame-sink.js'
 import type { ServiceLogger } from './logging.js'
@@ -475,7 +476,14 @@ export class PuppeteerCaptureEngine {
       pendingRecordingPath = undefined
       return { started: true }
     } catch (error) {
-      await this.cleanupPartialCapture(pendingRecorder, pendingRecordingPath)
+      if (pendingRecordingPath && isFfmpegCloseUnconfirmed(error)) {
+        this.log(
+          'warn',
+          `[WdioPuppeteerVideoService] FFmpeg did not confirm close after startup failed. Preserved ${pendingRecordingPath}.`,
+        )
+      } else {
+        await this.cleanupPartialCapture(pendingRecorder, pendingRecordingPath)
+      }
       throw error
     }
   }
@@ -531,16 +539,28 @@ export class PuppeteerCaptureEngine {
     // Read first: a spool has no encoder, and so no encoder result to check.
     const { output } = recorder
     const spool = output.kind === 'spool' ? output.spool : undefined
+    // Even a timed-out stop or discard can return while the child still owns
+    // its output. Never give such a path to retention, processing or reporting.
+    let recorderStopped = false
     if (options.discard) {
-      // Retention already decided this recording is not being kept. Frames are
-      // encoded as they are captured, so the encoding already done cannot be
-      // reclaimed; stopping gracefully would additionally drain whatever is
-      // still queued, flush, and finish writing a file that is deleted moments
-      // later. That tail is largest on a host whose encoder has fallen behind.
-      // A spool is closed by the abort before it is deleted.
+      // Retention already decided this recording is not being kept. Skip
+      // draining and flushing the remaining queue just to delete it.
       await recorder.abort()
+    } else {
+      recorderStopped = await this.stopRecorder(recorder)
+    }
+    this.logQueueStats(recorder)
+    const uncertain = !spool && recorder.ffmpegResult.closeUnconfirmed
+    if (uncertain) {
+      return {
+        capturedSeconds,
+        incompleteReason: `${uncertain.message} Preserved ${segment.recordingPath}.`,
+        segment: undefined,
+        streamOk: false,
+      }
+    }
+    if (options.discard) {
       await this.removeRecordingFile(spool?.path ?? segment.recordingPath)
-      this.logQueueStats(recorder)
       // Read after the abort, which reports an encoder exit that preceded it.
       const incompleteReason = recorder.incompleteReason
       return {
@@ -550,8 +570,6 @@ export class PuppeteerCaptureEngine {
         streamOk: true,
       }
     }
-    const recorderStopped = await this.stopRecorder(recorder)
-    this.logQueueStats(recorder)
     // A stop that missed its deadline was already reported and aborted, which
     // leaves what the encoder had written; only a completed stop has an
     // encoder result of its own to check.
@@ -684,8 +702,18 @@ export class PuppeteerCaptureEngine {
       await this.stopRecorder(recorder, { tailFrame: false })
       // A promotion that finished before the start failed wrote elsewhere.
       const { output } = recorder
-      if (output.kind === 'encoded' && output.outputPath !== undefined) {
-        await this.removeRecordingFile(output.outputPath)
+      if (output.kind === 'encoded') {
+        const uncertain = recorder.ffmpegResult.closeUnconfirmed
+        if (uncertain) {
+          this.log(
+            'warn',
+            `[WdioPuppeteerVideoService] ${uncertain.message} Preserved ${output.outputPath ?? recordingPath}.`,
+          )
+          return
+        }
+        if (output.outputPath !== undefined) {
+          await this.removeRecordingFile(output.outputPath)
+        }
       }
     }
     if (recordingPath) {
@@ -764,13 +792,15 @@ export class PuppeteerCaptureEngine {
     if (recorder.output.kind === 'spool') {
       return true
     }
-    const { code, diagnostic, signal } = recorder.ffmpegResult
-    if (code === 0 && signal === null) {
+    const { code, diagnostic, signal, stderrError } = recorder.ffmpegResult
+    if (code === 0 && signal === null && !stderrError && !diagnostic.trim()) {
       return true
     }
     const exit = signal
       ? `was terminated by ${signal}`
-      : `exited with code ${String(code)}`
+      : code === 0
+        ? 'reported an error'
+        : `exited with code ${String(code)}`
     const details = diagnostic ? `: ${diagnostic}` : '.'
     this.log(
       'warn',

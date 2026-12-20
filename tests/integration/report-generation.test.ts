@@ -537,10 +537,11 @@ describe('report generation from persisted artifacts', () => {
     const reportPath = path.join(outputDir, 'video-report.html')
     await fs.writeFile(reportPath, 'previous report')
     const denied = Object.assign(new Error('locked'), { code: 'EACCES' })
-    vi.spyOn(fs, 'readFile').mockRejectedValueOnce(denied)
+    const open = vi.spyOn(fs, 'open').mockRejectedValueOnce(denied)
     await expect(
       generateVideoReportForRun({ outputDir, runId, manifest }),
     ).rejects.toBe(denied)
+    expect(open.mock.calls[0]?.[0]).toBe(source)
     expect(await fs.readFile(reportPath, 'utf8')).toBe('previous report')
     expect(JSON.parse(await fs.readFile(source, 'utf8'))).toEqual(value)
     const result = await generateVideoReportForRun({

@@ -1057,7 +1057,7 @@ describe('RecordingController', () => {
         )
         const failure = keepArtifacts
           ? `Recording stream did not finish cleanly for: ${recordingPath} (${reason})`
-          : `Discarded recording was incomplete (${reason})`
+          : `Recording was incomplete (${reason})`
 
         // Retention keeps a failing test's video and discards a passing one's.
         const outcome = coordinator.endEntity({

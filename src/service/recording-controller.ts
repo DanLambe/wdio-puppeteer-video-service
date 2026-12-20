@@ -626,11 +626,10 @@ export class RecordingController implements ContextFollowerTarget {
   private holdStoppedSegment(stopped: CaptureStopResult): void {
     const { incompleteReason, segment, streamOk } = stopped
     if (!segment) {
-      // Retention already deleted the media, but capture had failed before
-      // then: the entry and failure policy must still say so.
+      // Discarded media and files a child may still own cannot be processed.
       if (incompleteReason) {
         this.reportCaptureFailure(
-          `Discarded recording was incomplete (${incompleteReason})`,
+          `Recording was incomplete (${incompleteReason})`,
         )
       }
       return

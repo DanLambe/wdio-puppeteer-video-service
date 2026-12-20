@@ -1,16 +1,24 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { type ClockBoundary, systemClock } from './boundaries.js'
+import { FFMPEG_TERMINATION_GRACE_MS } from './constants.js'
 import {
-  FFMPEG_TERMINATION_GRACE_MS,
-  FFMPEG_TERMINATION_HELPER_TIMEOUT_MS,
-} from './constants.js'
+  FFMPEG_CLOSE_TIMEOUT_MS,
+  FfmpegCloseUnconfirmedError,
+  hasFfmpegError,
+} from './ffmpeg-outcome.js'
 import type { ServiceLogger } from './logging.js'
 import {
   type FfmpegProcess,
+  guardLateErrors,
+  runBoundedTermination,
   type TerminateFfmpegProcessTree,
   terminateFfmpegProcessTree,
+  waitForTaskOrTimeout,
 } from './process-supervisor.js'
 import { Utf8TailBuffer } from './utf8-tail-buffer.js'
+
+// A failed kill may emit after the caller has stopped waiting. Keep no job state.
+const ignoreLateProcessError = (): void => {}
 
 export type SpawnFfmpegProcess = (
   ffmpegPath: string,
@@ -25,17 +33,27 @@ export type FfmpegRunResult =
       /** The end of FFmpeg's error output. */
       readonly diagnostic: string
       readonly signal: NodeJS.Signals | null
+      /** Error-level output anywhere in the invocation, even outside the tail. */
+      readonly stderrError?: boolean
     }
-  | { readonly kind: 'spawn-failed'; readonly message: string }
+  | {
+      readonly kind: 'spawn-failed'
+      readonly message: string
+      readonly error?: unknown
+      readonly retryable?: boolean
+    }
   | {
       readonly kind: 'stopped'
       /** Its own timeout, or a cancellation: `signal`, or every process stopped at shutdown. */
       readonly reason: 'cancelled' | 'timeout'
+      readonly closeUnconfirmed?: true
     }
 
 export interface RunFfmpegOptions {
   args: string[]
   available: boolean
+  /** Service-controlled -loglevel error jobs treat stderr as a failed encode. */
+  errorOnly?: boolean
   ffmpegPath: string
   log: ServiceLogger
   markUnavailable: () => void
@@ -92,6 +110,7 @@ export const spawnFfmpegProcess: SpawnFfmpegProcess = (
   })
 }
 
+/** Rejects on an unconfirmed close so callers cannot discard files still in use. */
 export const runFfmpeg = async (
   options: RunFfmpegOptions,
   dependencies: FfmpegRunnerDependencies = {},
@@ -121,8 +140,9 @@ export const runFfmpeg = async (
     return false
   }
 
-  return new Promise<boolean>((resolve) => {
+  return new Promise<boolean>((resolve, reject) => {
     const stderr = new Utf8TailBuffer(32_768)
+    let stderrError = false
     let settled = false
     let timeout: NodeJS.Timeout | undefined
     let stopReason: 'cancelled' | 'timeout' | undefined
@@ -133,7 +153,10 @@ export const runFfmpeg = async (
       resolveSettlement = resolveSettlementPromise
     })
 
-    const settle = (value: boolean): void => {
+    const settle = (
+      value: boolean,
+      error?: FfmpegCloseUnconfirmedError,
+    ): void => {
       if (settled) {
         return
       }
@@ -145,16 +168,31 @@ export const runFfmpeg = async (
       options.signal?.removeEventListener('abort', onAbort)
       unregisterProcess()
       resolveSettlement()
+      if (error) {
+        // The child or an inherited pipe could otherwise keep the worker alive.
+        proc.off?.('close', onClose)
+        proc.off?.('error', onProcessError)
+        proc.on('error', ignoreLateProcessError)
+        if (proc.stderr) {
+          proc.stderr.off('data', onDiagnostic)
+          guardLateErrors(proc.stderr)
+        }
+        proc.unref?.()
+        proc.stderr?.destroy?.()
+        reject(error)
+        return
+      }
       resolve(value)
     }
-    const settleStopped = (): void => {
+    const settleStopped = (error?: FfmpegCloseUnconfirmedError): void => {
       if (!settled) {
         options.onResult?.({
           kind: 'stopped',
           reason: stopReason ?? 'cancelled',
+          ...(error && { closeUnconfirmed: true }),
         })
       }
-      settle(false)
+      settle(false, error)
     }
     const isSettled = (): boolean => settled
 
@@ -171,7 +209,8 @@ export const runFfmpeg = async (
         clock,
         ffmpegProcess: proc,
         isSettled,
-        settle: settleStopped,
+        onCloseTimeout: () =>
+          settleStopped(new FfmpegCloseUnconfirmedError(options.operation)),
         settlement,
         terminateProcessTree,
       })
@@ -195,24 +234,32 @@ export const runFfmpeg = async (
       timeout.unref?.()
     }
 
-    proc.stderr?.on('data', (chunk: Buffer) => {
+    const onDiagnostic = (chunk: Buffer): void => {
       stderr.append(chunk)
-    })
+      if (options.errorOnly) {
+        stderrError ||= hasFfmpegError(chunk)
+      }
+    }
 
-    proc.on('error', (error: Error) => {
-      if (settled) {
+    const onProcessError = (error: Error): void => {
+      if (settled || stopReason) {
         return
       }
-      if (stopReason) {
-        settleStopped()
+      if (proc.pid !== undefined) {
+        // Failed kill or IPC is not evidence that a running child has closed.
+        options.log('warn', 'FFmpeg process error:', error)
+        void terminate()
         return
       }
 
       reportSpawnFailure(options, error)
       settle(false)
-    })
+    }
 
-    proc.on('close', (code: number | null, signal?: NodeJS.Signals | null) => {
+    const onClose = (
+      code: number | null,
+      signal?: NodeJS.Signals | null,
+    ): void => {
       if (settled) {
         return
       }
@@ -227,8 +274,9 @@ export const runFfmpeg = async (
         code,
         diagnostic: output.trim(),
         signal: signal ?? null,
+        ...(stderrError && { stderrError }),
       })
-      if (code === 0) {
+      if (code === 0 && !stderrError) {
         try {
           options.onStderr?.(output)
         } catch (error) {
@@ -242,12 +290,19 @@ export const runFfmpeg = async (
 
       const details = output.trim()
       const suffix = details ? `: ${details}` : ''
+      const exit =
+        code === 0
+          ? 'reported errors despite exiting successfully'
+          : `exited with code ${String(code)}`
       options.log(
         'warn',
-        `[WdioPuppeteerVideoService] ffmpeg ${options.operation} exited with code ${String(code)}${suffix}`,
+        `[WdioPuppeteerVideoService] ffmpeg ${options.operation} ${exit}${suffix}`,
       )
       settle(false)
-    })
+    }
+    proc.stderr?.on('data', onDiagnostic)
+    proc.on('error', onProcessError)
+    proc.on('close', onClose)
   })
 }
 
@@ -256,14 +311,23 @@ const reportSpawnFailure = (
   error: unknown,
 ): void => {
   const message = error instanceof Error ? error.message : String(error)
-  options.markUnavailable()
-  options.warnMissing(`ffmpeg ${options.operation} failed to start: ${message}`)
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code === 'ENOENT' || code === 'EACCES' || code === 'ENOEXEC') {
+    options.markUnavailable()
+    options.warnMissing(
+      `ffmpeg ${options.operation} failed to start: ${message}`,
+    )
+  }
   options.log(
     'warn',
     `[WdioPuppeteerVideoService] Failed to spawn ffmpeg for ${options.operation}: ${message}`,
   )
   options.onResult?.({
     kind: 'spawn-failed',
+    error,
+    ...((code === 'EAGAIN' || code === 'EMFILE' || code === 'ENFILE') && {
+      retryable: true,
+    }),
     message: `FFmpeg failed to start: ${message}`,
   })
 }
@@ -272,7 +336,7 @@ interface TerminateFfmpegAfterGraceOptions {
   clock: ClockBoundary
   ffmpegProcess: FfmpegProcess
   isSettled: () => boolean
-  settle: (value: boolean) => void
+  onCloseTimeout: () => void
   settlement: Promise<void>
   terminateProcessTree: TerminateFfmpegProcessTree
 }
@@ -288,7 +352,11 @@ const terminateFfmpegAfterGrace = async (
     return
   }
 
-  await waitForSettlementOrGrace(options.settlement, options.clock)
+  await waitForTaskOrTimeout(
+    options.settlement,
+    FFMPEG_TERMINATION_GRACE_MS,
+    options.clock,
+  )
   if (options.isSettled()) {
     return
   }
@@ -297,47 +365,15 @@ const terminateFfmpegAfterGrace = async (
     () => options.terminateProcessTree(options.ffmpegProcess, true),
     options.clock,
   )
-  options.settle(false)
-}
-
-const runBoundedTermination = async (
-  terminate: () => Promise<void>,
-  clock: ClockBoundary,
-): Promise<void> => {
-  await waitForTaskOrTimeout(
-    Promise.resolve().then(terminate),
-    FFMPEG_TERMINATION_HELPER_TIMEOUT_MS,
-    clock,
-  )
-}
-
-const waitForSettlementOrGrace = async (
-  settlement: Promise<void>,
-  clock: ClockBoundary,
-): Promise<void> => {
-  await waitForTaskOrTimeout(settlement, FFMPEG_TERMINATION_GRACE_MS, clock)
-}
-
-const waitForTaskOrTimeout = async (
-  task: Promise<unknown>,
-  timeoutMs: number,
-  clock: ClockBoundary,
-): Promise<void> => {
-  await new Promise<void>((resolve) => {
-    let settled = false
-    let timeout: NodeJS.Timeout | undefined
-    const settle = (): void => {
-      if (settled) {
-        return
-      }
-      settled = true
-      if (timeout) {
-        clock.clearTimeout(timeout)
-      }
-      resolve()
+  if (!options.isSettled()) {
+    // A successful taskkill can return before Node receives the close event.
+    await waitForTaskOrTimeout(
+      options.settlement,
+      FFMPEG_CLOSE_TIMEOUT_MS,
+      options.clock,
+    )
+    if (!options.isSettled()) {
+      options.onCloseTimeout()
     }
-    timeout = clock.setTimeout(settle, timeoutMs)
-    timeout.unref?.()
-    void task.then(settle, settle)
-  })
+  }
 }

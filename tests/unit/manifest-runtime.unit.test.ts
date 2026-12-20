@@ -863,9 +863,9 @@ describe('manifest runtime', () => {
     await fs.rm(journalDirectory, { recursive: true, force: true })
     await fs.writeFile(journalDirectory, 'not-a-directory', 'utf8')
 
-    await expect(aggregateManifestRun(context, 0)).rejects.toMatchObject({
-      code: expect.stringMatching(/^(EACCES|ENOTDIR|EPERM)$/u),
-    })
+    await expect(aggregateManifestRun(context, 0)).rejects.toThrow(
+      /plain directory/,
+    )
     await expect(
       fs.stat(path.join(outputDir, 'manifest.json')),
     ).rejects.toMatchObject({ code: 'ENOENT' })

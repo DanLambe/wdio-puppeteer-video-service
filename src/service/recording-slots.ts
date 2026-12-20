@@ -13,7 +13,10 @@ import {
   GLOBAL_RECORDING_SLOT_POLL_MS,
   GLOBAL_RECORDING_SLOT_TIMEOUT_MS,
 } from './constants.js'
-import { resolveGlobalSlotRunDirectories } from './global-slot-directory.js'
+import {
+  checkGlobalSlotDirectories,
+  resolveGlobalSlotRunDirectories,
+} from './global-slot-directory.js'
 import { createLauncherRegistrationError } from './launcher-context.js'
 import type { ServiceLogger } from './logging.js'
 import {
@@ -238,8 +241,16 @@ export class RecordingSlotScheduler {
     if (maxGlobalRecordings <= 0 || this.ownsGlobalSlot) {
       return true
     }
+    if (signal?.aborted) {
+      return false
+    }
 
     const lockDir = this.resolveLockDir()
+    await checkGlobalSlotDirectories(
+      this.options.outputDir,
+      this.options.globalRecordingLockDir,
+      lockDir,
+    )
     await this.fileSystem.mkdir(lockDir).catch((error: unknown) => {
       throw new OwnedFileLeaseOperationalError(
         lockDir,
@@ -256,12 +267,20 @@ export class RecordingSlotScheduler {
     const deadline = this.clock.now() + Math.max(0, timeout)
     let attempt: GlobalSlotAttempt
     do {
-      attempt = await this.tryAcquireGlobal(lockDir, maxGlobalRecordings)
+      attempt = await this.tryAcquireGlobal(
+        lockDir,
+        maxGlobalRecordings,
+        signal,
+      )
       if (attempt.acquired) {
         return true
       }
 
-      if (!attempt.canRetry || this.clock.now() >= deadline) {
+      if (
+        signal?.aborted ||
+        !attempt.canRetry ||
+        this.clock.now() >= deadline
+      ) {
         break
       }
 
@@ -291,14 +310,22 @@ export class RecordingSlotScheduler {
   async tryAcquireGlobal(
     lockDir: string,
     maxGlobalRecordings: number,
+    signal?: AbortSignal,
   ): Promise<GlobalSlotAttempt> {
     const failures: unknown[] = []
     let canRetry = false
     for (let slotIndex = 1; slotIndex <= maxGlobalRecordings; slotIndex += 1) {
+      if (signal?.aborted) {
+        break
+      }
       const slotPath = path.join(lockDir, `slot-${slotIndex}.lock`)
       try {
         const acquired = await this.openOwnedGlobalSlot(slotPath)
         if (acquired) {
+          if (signal?.aborted) {
+            await this.releaseGlobal()
+            break
+          }
           return { acquired: true, canRetry: false, failures: [] }
         }
         canRetry = true

@@ -16,6 +16,7 @@ import {
 } from '../../src/service/capture.js'
 import { CaptureSession } from '../../src/service/capture-session.js'
 import type { ActiveSegment } from '../../src/service/constants.js'
+import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
 import { resolveServiceConfiguration } from '../../src/service/options.js'
 import { PAGE_MARKER_PROPERTY } from '../../src/service/page-lookup.js'
 import {
@@ -23,6 +24,7 @@ import {
   PuppeteerCaptureEngine,
 } from '../../src/service/puppeteer-capture-engine.js'
 import type {
+  FfmpegResult,
   ScreencastOutput,
   ScreencastQueueStats,
   ScreencastRecorder,
@@ -36,11 +38,7 @@ import type { PromotionPlan } from '../../src/service/spool-promotion.js'
 interface FakeRecorder {
   abort: ReturnType<typeof vi.fn<() => Promise<void>>>
   output: ScreencastOutput
-  ffmpegResult: {
-    code: number | null
-    diagnostic: string
-    signal: NodeJS.Signals | null
-  }
+  ffmpegResult: FfmpegResult
   frameCount: number
   incompleteReason: string | undefined
   queueStats: ScreencastQueueStats
@@ -763,6 +761,73 @@ describe('Puppeteer capture engine', () => {
     expect(harness.session.hasCapture).toBe(false)
     await expect(fs.stat(outputPath)).rejects.toThrow()
     expect(harness.logs.filter(({ level }) => level === 'warn')).toEqual([])
+  })
+
+  it('retains a failed startup reservation until FFmpeg close is certain', async () => {
+    const output = path.join(await createTempDir(), 'starting.webm')
+    const harness = createHarness()
+    const error = new FfmpegCloseUnconfirmedError('startup')
+    harness.startScreencast.mockRejectedValueOnce(error)
+    await expect(startCapture(harness, output)).rejects.toBe(error)
+    await expect(fs.readFile(output, 'utf8')).resolves.toBe('')
+    expect(harness.logs).toContainEqual({
+      level: 'warn',
+      message: expect.stringContaining(output),
+    })
+  })
+
+  it.each(['discard', 'reset', 'stop'] as const)(
+    'never deletes or hands off an unconfirmed live output on %s',
+    async (operation) => {
+      const output = path.join(await createTempDir(), 'owned.webm')
+      const harness = createHarness()
+      await startCapture(harness, output)
+      await encode(output, 'owned')
+      harness.recorder.ffmpegResult = {
+        code: null,
+        diagnostic: '',
+        signal: null,
+        closeUnconfirmed: new FfmpegCloseUnconfirmedError('live encoder'),
+      }
+      if (operation === 'reset') {
+        await harness.engine.resetRecording()
+        expect(harness.logs).toContainEqual({
+          level: 'warn',
+          message: expect.stringContaining(output),
+        })
+      } else {
+        await expect(
+          harness.engine.stopCapture({ discard: operation === 'discard' }),
+        ).resolves.toMatchObject({
+          segment: undefined,
+          streamOk: false,
+          incompleteReason: expect.stringContaining(output),
+        })
+      }
+      await expect(fs.readFile(output, 'utf8')).resolves.toBe('owned')
+    },
+  )
+
+  it('keeps a corrupt exit-zero live recording as unclean when diagnostics rolled out of the tail', async () => {
+    const output = path.join(await createTempDir(), 'corrupt.webm')
+    const harness = createHarness()
+    await startCapture(harness, output)
+    await encode(output, 'corrupt')
+    harness.recorder.ffmpegResult = {
+      code: 0,
+      diagnostic: '',
+      signal: null,
+      stderrError: true,
+    }
+    await expect(harness.engine.stopCapture()).resolves.toMatchObject({
+      segment: { recordingPath: output, transcode: false },
+      streamOk: false,
+    })
+    await expect(fs.readFile(output, 'utf8')).resolves.toBe('corrupt')
+    expect(harness.logs).toContainEqual({
+      level: 'warn',
+      message: expect.stringContaining('reported an error'),
+    })
   })
 
   it('releases a partially created segment and its reserved file exactly once', async () => {

@@ -367,6 +367,9 @@ describe('WdioPuppeteerVideoReporter', () => {
       '',
       ' report.html',
       'report?.html',
+      'nested/report.html',
+      'nested\\report.html',
+      '..\\report.html',
       'bad\u0000.html',
     ]) {
       expect(() => normalizeReportFileName(invalidName)).toThrow(TypeError)
@@ -1520,7 +1523,58 @@ describe("removing a run's reporter fragments", () => {
     await expect(removeReporterFragments(outputDir, 'run-123')).rejects.toThrow(
       'not a plain directory',
     )
+    await expect(readReporterFragments(outputDir, 'run-123')).rejects.toThrow(
+      'not a plain directory',
+    )
+    await expect(
+      writeReporterFragment(
+        outputDir,
+        createFragment('run-123', '0-0', [], []),
+      ),
+    ).rejects.toThrow('not a plain directory')
+    expect(await fs.readdir(victim)).toEqual(['important.txt'])
     expect(await exists(path.join(victim, 'important.txt'))).toBe(true)
+  })
+
+  it('rejects a fragment replaced between inspection and open', async () => {
+    const outputDir = await createTempDir()
+    const directory = getReporterFragmentDirectory(outputDir, 'run-123')
+    await fs.mkdir(directory, { recursive: true })
+    const file = path.join(directory, 'worker.json')
+    await fs.writeFile(file, '{}')
+    const open = fs.open.bind(fs)
+    const swap = vi
+      .spyOn(fs, 'open')
+      .mockImplementationOnce(async (...args) => {
+        await fs.rename(file, `${file}.old`)
+        await fs.writeFile(file, '{}')
+        return open(...args)
+      })
+    try {
+      await expect(
+        readReporterFragments(outputDir, 'run-123'),
+      ).rejects.toMatchObject({ code: 'EAGAIN' })
+    } finally {
+      swap.mockRestore()
+    }
+  })
+
+  it('does not read a fragment through a link', async () => {
+    const outputDir = await createTempDir()
+    const directory = getReporterFragmentDirectory(outputDir, 'run-123')
+    const outside = path.join(outputDir, 'outside')
+    await fs.mkdir(directory, { recursive: true })
+    await fs.mkdir(outside)
+    await fs.symlink(outside, path.join(directory, 'link.json'), linkType)
+    const open = vi.spyOn(fs, 'open')
+    try {
+      await expect(readReporterFragments(outputDir, 'run-123')).rejects.toThrow(
+        'plain file',
+      )
+      expect(open).not.toHaveBeenCalled()
+    } finally {
+      open.mockRestore()
+    }
   })
 
   it('refuses a linked run directory and leaves its target alone', async () => {
