@@ -1812,3 +1812,150 @@ describe('Puppeteer capture engine, deferred capture', () => {
     await expect(fs.access(spoolPath)).rejects.toThrow()
   })
 })
+
+describe('PuppeteerCaptureEngine capture loss observation', () => {
+  it.each(['close-then-detach', 'detach-then-close'] as const)(
+    'emits one loss event per capture generation and timestamps loss immediately (%s)',
+    async (order) => {
+      const tempDir = await createTempDir()
+      let now = 1_000
+      const clock: ClockBoundary = {
+        ...systemClock,
+        now: () => now,
+      }
+      const pageEmitter = new EventEmitter()
+      let closed = false
+      const page = Object.assign(pageEmitter, {
+        bringToFront: vi.fn(async () => {}),
+        evaluate: vi.fn(
+          async (callback: (property: string) => unknown, property: string) =>
+            callback(property),
+        ),
+        isClosed: () => closed,
+        setViewport: vi.fn(async () => {}),
+        viewport: vi.fn(() => ({ height: 600, width: 800 })),
+      }) as unknown as Page
+      const browserEmitter = new EventEmitter()
+      const puppeteerBrowser = Object.assign(browserEmitter, {
+        connected: true,
+        pages: vi.fn(async () => [page]),
+      })
+      const session = new CaptureSession()
+      session.setBrowser({
+        capabilities: { browserName: 'chrome', webSocketUrl: 'ws://bidi' },
+        execute: vi.fn(
+          async (
+            callback: (property: string, id: string) => void,
+            property: string,
+            id: string,
+          ) => {
+            callback(property, id)
+          },
+        ),
+        getWindowHandle: vi.fn(async () => 'tab-b'),
+        getWindowHandles: vi.fn(async () => ['tab-a']),
+        options: { hostname: 'localhost' },
+      } as never)
+
+      let detachCallback: (() => void) | undefined
+      const markCaptureLost = vi.fn(() => true)
+      const recorder = {
+        ...createRecorder(),
+        markCaptureLost,
+        observeSessionDetach: vi.fn((callback: () => void) => {
+          detachCallback = callback
+          return () => {
+            detachCallback = undefined
+          }
+        }),
+      }
+      const lostEvents: Array<
+        Parameters<
+          NonNullable<
+            ConstructorParameters<
+              typeof PuppeteerCaptureEngine
+            >[0]['onCaptureLost']
+          >
+        >[0]
+      > = []
+      const engine = new PuppeteerCaptureEngine({
+        capture: resolveServiceConfiguration({
+          capture: { framePriming: false },
+        }).options.capture,
+        clock,
+        connectPuppeteer: async () => puppeteerBrowser as never,
+        fileSystem: nodeFileSystem,
+        getSessionToken: () => 'tok',
+        log: () => {},
+        onCaptureLost: (event) => {
+          lostEvents.push(event)
+        },
+        onConnectionFailure: () => {},
+        onProtocolChanged: () => {},
+        session,
+        startScreencast: async () => recorder as never,
+        uuid: () => 'u1',
+      })
+
+      session.beginRecording('popup')
+      const segmentPath = path.join(tempDir, 'popup_part1.webm')
+      await fs.writeFile(segmentPath, '')
+      await engine.startCapture({
+        createOutput: async () => ({
+          outputFormat: 'webm',
+          outputPath: segmentPath,
+          recordingFormat: 'webm',
+          recordingPath: segmentPath,
+          transcodeEnabled: false,
+        }),
+        ffmpegPath: 'ffmpeg',
+        transcodeOptions: { deleteOriginal: true },
+      })
+
+      now = 2_000
+      if (order === 'close-then-detach') {
+        closed = true
+        pageEmitter.emit('close')
+        detachCallback?.()
+      } else {
+        detachCallback?.()
+        closed = true
+        pageEmitter.emit('close')
+      }
+
+      expect(lostEvents).toHaveLength(1)
+      expect(markCaptureLost).toHaveBeenCalledTimes(2)
+      expect(lostEvents[0]?.captureGeneration).toBe(
+        engine.currentCaptureGeneration,
+      )
+      expect(lostEvents[0]?.isPageClosed()).toBe(true)
+      expect(lostEvents[0]?.isSessionDetached()).toBe(true)
+      expect(lostEvents[0]?.isBrowserDisconnected()).toBe(false)
+
+      // Wall clock advances 5s before stopCapture(); capturedSeconds reflects
+      // the 1s before loss, not the 5s post-loss wait.
+      now = 7_000
+      const stopped = await engine.stopCapture()
+      expect(stopped.capturedSeconds).toBe(1)
+
+      // Late events from the stopped capture generation are ignored.
+      browserEmitter.emit('disconnected')
+      pageEmitter.emit('close')
+      expect(lostEvents).toHaveLength(1)
+    },
+  )
+
+  it('can invalidate a disconnected browser connection without wiping the recorded protocol', async () => {
+    const harness = createHarness()
+    await harness.engine.preparePage()
+    expect(harness.session.puppeteerBrowser).toBeDefined()
+    expect(harness.protocols).toEqual(['bidi+cdp'])
+
+    harness.engine.resetConnection({ preserveProtocol: true })
+    expect(harness.session.puppeteerBrowser).toBeUndefined()
+    expect(harness.protocols).toEqual(['bidi+cdp'])
+
+    harness.engine.resetConnection()
+    expect(harness.protocols).toEqual(['bidi+cdp', 'unsupported'])
+  })
+})

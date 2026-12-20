@@ -621,10 +621,10 @@ describe('RecordingMediaCoordinator', () => {
 
   it('keeps original segments when an immediate merge fails', async () => {
     const tempDir = await createTempDir()
-    const segmentPaths = [
-      path.join(tempDir, 'checkout_part1.webm'),
-      path.join(tempDir, 'checkout_part2.webm'),
-    ]
+    const segmentPaths = await createInputFiles(tempDir, [
+      'checkout_part1.webm',
+      'checkout_part2.webm',
+    ])
     const harness = createHarness({
       outputDir: tempDir,
       processing: { merge: { deleteSegments: true, enabled: true } },
@@ -652,10 +652,10 @@ describe('RecordingMediaCoordinator', () => {
 
   it('publishes a successful immediate merge and removes deleted segment paths', async () => {
     const tempDir = await createTempDir()
-    const segmentPaths = [
-      path.join(tempDir, 'checkout_part1.webm'),
-      path.join(tempDir, 'checkout_part2.webm'),
-    ]
+    const segmentPaths = await createInputFiles(tempDir, [
+      'checkout_part1.webm',
+      'checkout_part2.webm',
+    ])
     const mergedPath = path.join(tempDir, 'checkout.webm')
     const harness = createHarness({
       outputDir: tempDir,
@@ -678,7 +678,12 @@ describe('RecordingMediaCoordinator', () => {
 
   it('retains source paths when a successful immediate merge is configured not to delete them', async () => {
     const tempDir = await createTempDir()
-    const segmentPath = path.join(tempDir, 'checkout_part1.webm')
+    const [segmentPath] = await createInputFiles(tempDir, [
+      'checkout_part1.webm',
+    ])
+    if (!segmentPath) {
+      throw new Error('Expected test segment file')
+    }
     const mergedPath = path.join(tempDir, 'checkout.webm')
     const harness = createHarness({
       outputDir: tempDir,
@@ -693,6 +698,324 @@ describe('RecordingMediaCoordinator', () => {
     expect(harness.captureSession.recordedPaths).toEqual([
       segmentPath,
       mergedPath,
+    ])
+  })
+
+  it('includes collision-renamed segments in part order for immediate and deferred merges', async () => {
+    const tempDir = await createTempDir()
+    const [part1, part2, part3, preexistingPart2] = await createInputFiles(
+      tempDir,
+      [
+        'checkout_part1.webm',
+        'checkout_run2_part2.webm',
+        'checkout_part3.webm',
+        'checkout_part2.webm',
+      ],
+    )
+    if (!part1 || !part2 || !part3 || !preexistingPart2) {
+      throw new Error('Expected collision test files')
+    }
+    const mergedPath = path.join(tempDir, 'checkout.webm')
+    const harness = createHarness({
+      outputDir: tempDir,
+      processing: { merge: { deleteSegments: true, enabled: true } },
+    })
+    harness.captureSession.beginRecording('checkout')
+    harness.captureSession.retainSegment(
+      { part: 1, tab: { contextId: 'tab-a', ordinal: 1, reason: 'start' } },
+      part1,
+    )
+    harness.captureSession.retainSegment(
+      { part: 2, tab: { contextId: 'tab-b', ordinal: 2, reason: 'command' } },
+      part2,
+    )
+    harness.captureSession.retainSegment(
+      { part: 3, tab: { contextId: 'tab-a', ordinal: 1, reason: 'command' } },
+      part3,
+    )
+    harness.coordinator.queueDeferredMerge()
+    expect(harness.coordinator.pendingTasks).toEqual([
+      expect.objectContaining({
+        kind: 'merge',
+        segmentPaths: [part1, part2, part3],
+      }),
+    ])
+
+    harness.merge.mockResolvedValue(mergedPath)
+    await harness.coordinator.mergeCurrentSegments()
+
+    expect(harness.merge).toHaveBeenCalledWith({
+      deleteSegments: true,
+      ffmpegOperation: 'segment merge',
+      mergedPath,
+      segmentPaths: [part1, part2, part3],
+      writeFailureContext: 'merge',
+    })
+    expect(harness.captureSession.recordedPaths).toEqual([mergedPath])
+    await expect(fs.readFile(preexistingPart2, 'utf8')).resolves.toBe(
+      'checkout_part2.webm',
+    )
+  })
+
+  it('preserves [1, 2, 1] tabs through deferred merge and MP4 transcode with collision-renamed parts', async () => {
+    const tempDir = await createTempDir()
+    const [part1, part2Collision, part3, preexistingPart2] =
+      await createInputFiles(tempDir, [
+        'collide_part1.webm',
+        'collide_run2_part2.webm',
+        'collide_part3.webm',
+        'collide_part2.webm',
+      ])
+    if (!part1 || !part2Collision || !part3 || !preexistingPart2) {
+      throw new Error('Expected collision merge files')
+    }
+    const mergedWebm = path.join(tempDir, 'collide.webm')
+    const context = await createManifestRunContext(tempDir)
+    const recorder = new ManifestWorkerRecorder({
+      cid: '0-0',
+      context,
+      framework: 'mocha',
+    })
+    await recorder.beginEntity({
+      attempt: 0,
+      scope: 'test',
+      specPaths: ['tests/collide.spec.ts'],
+      test: { fullName: 'collide', title: 'collide' },
+    })
+    const harness = createHarness(
+      {
+        outputDir: tempDir,
+        processing: {
+          format: 'mp4',
+          merge: { deleteSegments: true, enabled: true },
+          timing: 'after-worker',
+          transcode: { enabled: true },
+        },
+      },
+      recorder,
+    )
+    harness.captureSession.beginRecording('collide')
+    const makeTab = (
+      contextId: string,
+      ordinal: number,
+      reason: 'start' | 'command',
+    ) => ({ contextId, ordinal, reason })
+    const tab1 = makeTab('tab-a', 1, 'start')
+    const tab2 = makeTab('tab-b', 2, 'command')
+    const tab3 = makeTab('tab-a', 1, 'command')
+    const tabs = new Map([
+      [1, tab1],
+      [2, tab2],
+      [3, tab3],
+    ])
+    harness.captureSession.retainSegment({ part: 1, tab: tab1 }, part1)
+    harness.captureSession.retainSegment({ part: 2, tab: tab2 }, part2Collision)
+    harness.captureSession.retainSegment({ part: 3, tab: tab3 }, part3)
+    harness.coordinator.queueDeferredMerge()
+    await recorder.completeCurrent({
+      decision: 'recorded',
+      paths: [part1, part2Collision, part3],
+      processingOperation: 'merge',
+      processingOutcome: 'pending',
+      result: 'passed',
+      tabs,
+    })
+
+    harness.merge.mockImplementation(async ({ segmentPaths }) => {
+      expect(segmentPaths).toEqual([part1, part2Collision, part3])
+      await fs.writeFile(mergedWebm, 'merged-webm', 'utf8')
+      return mergedWebm
+    })
+    harness.transcode.mockImplementation(async ({ inputPath, outputPath }) => {
+      expect(inputPath).toBe(mergedWebm)
+      await fs.writeFile(outputPath, 'merged-mp4', 'utf8')
+      return outputPath
+    })
+
+    await harness.coordinator.flush()
+    await recorder.flush()
+
+    const manifest = await aggregateManifestRun(context, 0)
+    const entry = manifest.runs[0]?.entries[0]
+    expect(entry?.capture.decision).toBe('recorded')
+    expect(entry?.capture.final?.path).toBe('collide.mp4')
+    expect(entry?.capture.final?.tabs?.map((tab) => tab.ordinal)).toEqual([
+      1, 2, 1,
+    ])
+    await expect(fs.readFile(preexistingPart2, 'utf8')).resolves.toBe(
+      'collide_part2.webm',
+    )
+  })
+
+  it('fails immediate and deferred merges without deleting surviving inputs when an expected part is missing', async () => {
+    const tempDir = await createTempDir()
+    const [part1, part3] = await createInputFiles(tempDir, [
+      'checkout_part1.webm',
+      'checkout_part3.webm',
+    ])
+    const missingPart2 = path.join(tempDir, 'checkout_run2_part2.webm')
+    if (!part1 || !part3) {
+      throw new Error('Expected surviving segment files')
+    }
+    const context = await createManifestRunContext(tempDir)
+    const recorder = new ManifestWorkerRecorder({
+      cid: '0-0',
+      context,
+      framework: 'mocha',
+    })
+    await recorder.beginEntity({
+      attempt: 0,
+      scope: 'test',
+      specPaths: ['tests/checkout.spec.ts'],
+      test: { fullName: 'checkout', title: 'checkout' },
+    })
+    const entryId = await recorder.completeCurrent({
+      decision: 'recorded',
+      paths: [part1, missingPart2, part3],
+      processingOperation: 'merge',
+      processingOutcome: 'pending',
+      result: 'passed',
+    })
+    const harness = createHarness(
+      {
+        outputDir: tempDir,
+        processing: { merge: { deleteSegments: true, enabled: true } },
+      },
+      recorder,
+    )
+    harness.captureSession.beginRecording('checkout')
+    harness.captureSession.retainSegment({ part: 1 }, part1)
+    harness.captureSession.retainSegment({ part: 2 }, missingPart2)
+    harness.captureSession.retainSegment({ part: 3 }, part3)
+
+    await harness.coordinator.mergeCurrentSegments()
+
+    expect(harness.merge).not.toHaveBeenCalled()
+    expect(harness.captureSession.recordedPaths).toEqual([part1, part3])
+    expect(harness.reportFailure).toHaveBeenCalledWith(
+      'Merge failed because expected segment(s) are 1 missing, keeping 2 of 3 original segment(s).',
+    )
+    await expect(fs.readFile(part1, 'utf8')).resolves.toBe(
+      'checkout_part1.webm',
+    )
+    await expect(fs.readFile(part3, 'utf8')).resolves.toBe(
+      'checkout_part3.webm',
+    )
+
+    await harness.coordinator.executeMerge({
+      deleteSegments: true,
+      kind: 'merge',
+      ...(entryId ? { manifestEntryId: entryId } : {}),
+      mergedPath: path.join(tempDir, 'checkout.webm'),
+      segmentPaths: [part1, missingPart2, part3],
+    })
+
+    expect(harness.merge).not.toHaveBeenCalled()
+    expect(harness.reportFailure).toHaveBeenCalledWith(
+      'Deferred merge failed because expected segment(s) are 1 missing, keeping 2 of 3 original segment(s).',
+    )
+    await recorder.flush()
+    const manifest = await aggregateManifestRun(context, 0)
+    const entry = manifest.runs[0]?.entries.at(-1)
+    expect(entry?.capture.decision).toBe('failed')
+    expect(entry?.capture.reason).toBe('deferred-merge-input-missing')
+    expect(entry?.capture.segments.map((segment) => segment.path)).toEqual([
+      'checkout_part1.webm',
+      'checkout_part3.webm',
+    ])
+    expect(entry?.capture.final).toBeUndefined()
+    expect(entry?.processing.outcome).toBe('failed')
+    expect(entry?.processing.operation).toBe('merge')
+  })
+
+  it('rejects empty and unreadable merge inputs and returns explicit failed outcomes', async () => {
+    const tempDir = await createTempDir()
+    const [part1, part3] = await createInputFiles(tempDir, [
+      'inspect_part1.webm',
+      'inspect_part3.webm',
+    ])
+    const emptyPart2 = path.join(tempDir, 'inspect_part2.webm')
+    await fs.writeFile(emptyPart2, '')
+    if (!part1 || !part3) {
+      throw new Error('Expected surviving segment files')
+    }
+    const context = await createManifestRunContext(tempDir)
+    const recorder = new ManifestWorkerRecorder({
+      cid: '0-0',
+      context,
+      framework: 'mocha',
+    })
+    await recorder.beginEntity({
+      attempt: 0,
+      scope: 'test',
+      specPaths: ['tests/inspect.spec.ts'],
+      test: { fullName: 'inspect', title: 'inspect' },
+    })
+    const entryId = await recorder.completeCurrent({
+      decision: 'recorded',
+      paths: [part1, emptyPart2, part3],
+      processingOperation: 'merge',
+      processingOutcome: 'pending',
+      result: 'passed',
+    })
+    const harness = createHarness(
+      {
+        failurePolicy: 'warn',
+        outputDir: tempDir,
+        processing: { merge: { deleteSegments: true, enabled: true } },
+      },
+      recorder,
+    )
+    harness.captureSession.beginRecording('inspect')
+    harness.captureSession.retainSegment({ part: 1 }, part1)
+    harness.captureSession.retainSegment({ part: 2 }, emptyPart2)
+    harness.captureSession.retainSegment({ part: 3 }, part3)
+
+    const immediateOutcome = await harness.coordinator.mergeCurrentSegments()
+    expect(immediateOutcome.kind).toBe('failed')
+    if (immediateOutcome.kind === 'failed') {
+      expect(immediateOutcome.reason).toContain('1 empty')
+    }
+    expect(harness.merge).not.toHaveBeenCalled()
+    expect(harness.captureSession.recordedPaths).toEqual([part1, part3])
+
+    await harness.coordinator.executeMerge({
+      deleteSegments: true,
+      kind: 'merge',
+      ...(entryId ? { manifestEntryId: entryId } : {}),
+      mergedPath: path.join(tempDir, 'inspect.webm'),
+      segmentPaths: [part1, emptyPart2, part3],
+    })
+    await recorder.flush()
+    const manifest = await aggregateManifestRun(context, 0)
+    const emptyEntry = manifest.runs[0]?.entries.at(-1)
+    expect(emptyEntry?.capture.decision).toBe('failed')
+    expect(emptyEntry?.capture.reason).toBe('deferred-merge-input-empty')
+    expect(emptyEntry?.capture.segments.map((segment) => segment.path)).toEqual(
+      ['inspect_part1.webm', 'inspect_part3.webm'],
+    )
+
+    // Unreadable stat failure (non-ENOENT) is preserved instead of treated as missing.
+    const unreadable = Object.assign(new Error('permission denied'), {
+      code: 'EACCES',
+    })
+    const realStat = nodeFileSystem.stat.bind(nodeFileSystem)
+    vi.spyOn(nodeFileSystem, 'stat').mockImplementation(async (filePath) => {
+      if (filePath === emptyPart2) {
+        throw unreadable
+      }
+      return realStat(filePath)
+    })
+    harness.captureSession.retainSegment({ part: 2 }, emptyPart2)
+    const unreadableOutcome = await harness.coordinator.mergeCurrentSegments()
+    expect(unreadableOutcome.kind).toBe('failed')
+    if (unreadableOutcome.kind === 'failed') {
+      expect(unreadableOutcome.reason).toContain('1 unreadable')
+    }
+    expect(harness.captureSession.recordedPaths).toEqual([
+      part1,
+      part3,
+      emptyPart2,
     ])
   })
 
@@ -845,7 +1168,7 @@ describe('RecordingMediaCoordinator', () => {
     )
     expect(completeDeferred).toHaveBeenCalledWith('missing-entry', {
       decision: 'failed',
-      paths: [missingInput],
+      paths: [],
       processingOperation: 'transcode',
       processingOutcome: 'failed',
       reason: 'deferred-transcode-input-missing',
@@ -869,12 +1192,56 @@ describe('RecordingMediaCoordinator', () => {
     })
   })
 
+  it('omits a phantom 0-byte capture.final when a deferred transcode input is missing', async () => {
+    const tempDir = await createTempDir()
+    const missingInput = path.join(tempDir, 'missing_part1.webm')
+    const outputPath = path.join(tempDir, 'missing_part1.mp4')
+    const context = await createManifestRunContext(tempDir)
+    const recorder = new ManifestWorkerRecorder({
+      cid: '0-0',
+      context,
+      framework: 'mocha',
+    })
+    await recorder.beginEntity({
+      attempt: 0,
+      scope: 'test',
+      specPaths: ['tests/missing.spec.ts'],
+      test: { fullName: 'missing', title: 'missing' },
+    })
+    const entryId = await recorder.completeCurrent({
+      decision: 'recorded',
+      paths: [missingInput],
+      processingOperation: 'transcode',
+      processingOutcome: 'pending',
+      result: 'passed',
+    })
+    const harness = createHarness({}, recorder)
+
+    await harness.coordinator.executeTranscode({
+      deleteOriginal: true,
+      inputPath: missingInput,
+      kind: 'transcode',
+      ...(entryId ? { manifestEntryId: entryId } : {}),
+      outputPath,
+    })
+    await recorder.flush()
+
+    const manifest = await aggregateManifestRun(context, 0)
+    const entry = manifest.runs[0]?.entries.at(-1)
+    expect(entry?.capture.decision).toBe('failed')
+    expect(entry?.capture.reason).toBe('deferred-transcode-input-missing')
+    expect(entry?.capture.segments).toEqual([])
+    expect(entry?.capture.final).toBeUndefined()
+    expect(entry?.processing.outcome).toBe('failed')
+    expect(entry?.processing.operation).toBe('transcode')
+  })
+
   it('chains a successful deferred merge into MP4 transcoding', async () => {
     const tempDir = await createTempDir()
-    const segmentPaths = [
-      path.join(tempDir, 'capture_part1.webm'),
-      path.join(tempDir, 'capture_part2.webm'),
-    ]
+    const segmentPaths = await createInputFiles(tempDir, [
+      'capture_part1.webm',
+      'capture_part2.webm',
+    ])
     const mergedPath = path.join(tempDir, 'capture.webm')
     const outputPath = path.join(tempDir, 'capture.mp4')
     const recorder = await createManifestRecorder(tempDir)
@@ -927,6 +1294,15 @@ describe('RecordingMediaCoordinator', () => {
 
   it('records terminal deferred merge success and failure outcomes', async () => {
     const tempDir = await createTempDir()
+    const [successfulSegment, failedPart1, failedPart2] =
+      await createInputFiles(tempDir, [
+        'successful_part1.webm',
+        'failed_part1.webm',
+        'failed_part2.webm',
+      ])
+    if (!successfulSegment || !failedPart1 || !failedPart2) {
+      throw new Error('Expected merge fixture files')
+    }
     const recorder = await createManifestRecorder(tempDir)
     const completeDeferred = vi
       .spyOn(recorder, 'completeDeferred')
@@ -937,7 +1313,7 @@ describe('RecordingMediaCoordinator', () => {
       kind: 'merge' as const,
       manifestEntryId: 'successful-merge',
       mergedPath: path.join(tempDir, 'successful.webm'),
-      segmentPaths: [path.join(tempDir, 'successful_part1.webm')],
+      segmentPaths: [successfulSegment],
     }
     harness.merge.mockResolvedValueOnce(successfulTask.mergedPath)
 
@@ -955,10 +1331,7 @@ describe('RecordingMediaCoordinator', () => {
       kind: 'merge' as const,
       manifestEntryId: 'failed-merge',
       mergedPath: path.join(tempDir, 'failed.webm'),
-      segmentPaths: [
-        path.join(tempDir, 'failed_part1.webm'),
-        path.join(tempDir, 'failed_part2.webm'),
-      ],
+      segmentPaths: [failedPart1, failedPart2],
     }
     harness.merge.mockResolvedValueOnce(undefined)
 
@@ -978,6 +1351,12 @@ describe('RecordingMediaCoordinator', () => {
 
   it('flushes queued merge work and treats manifest recording as optional', async () => {
     const tempDir = await createTempDir()
+    const [segmentPath] = await createInputFiles(tempDir, [
+      'capture_part1.webm',
+    ])
+    if (!segmentPath) {
+      throw new Error('Expected queued merge fixture file')
+    }
     const mergedPath = path.join(tempDir, 'capture.webm')
     const harness = createHarness({
       concurrency: { maxPostProcessesPerProcess: 1 },
@@ -988,7 +1367,7 @@ describe('RecordingMediaCoordinator', () => {
       deleteSegments: false,
       kind: 'merge',
       mergedPath,
-      segmentPaths: [path.join(tempDir, 'capture_part1.webm')],
+      segmentPaths: [segmentPath],
     })
 
     await harness.coordinator.flush()

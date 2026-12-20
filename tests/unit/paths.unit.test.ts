@@ -107,6 +107,19 @@ describe('paths artifact path helpers', () => {
       path.join('videos', 'checkout_part2.webm'),
       path.join('videos', 'checkout_part10.webm'),
     ])
+    expect(
+      collectCurrentTestSegmentPaths('checkout', [
+        path.join('videos', 'checkout_part3.webm'),
+        path.join('videos', 'checkout_run2_part2.webm'),
+        path.join('videos', 'checkout_run3_part1.webm'),
+        path.join('videos', 'checkout_run2.webm'),
+        path.join('videos', 'checkout_extra_part1.webm'),
+      ]),
+    ).toEqual([
+      path.join('videos', 'checkout_run3_part1.webm'),
+      path.join('videos', 'checkout_run2_part2.webm'),
+      path.join('videos', 'checkout_part3.webm'),
+    ])
     expect(collectCurrentTestSegmentPaths('', segments)).toEqual([])
   })
 

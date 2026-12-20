@@ -153,6 +153,9 @@ export const buildConcatMergeArgs = (
   mergedPath: string,
 ): string[] => {
   return [
+    '-v',
+    'error',
+    '-xerror',
     '-n',
     '-f',
     'concat',
@@ -315,6 +318,7 @@ const produceMergedArtifact = async (options: {
     return await options.runFfmpeg(
       buildConcatMergeArgs(options.concatListPath, options.temporaryPath),
       options.ffmpegOperation,
+      { errorOnly: true },
     )
   } catch (error) {
     preserveList = isFfmpegCloseUnconfirmed(error)

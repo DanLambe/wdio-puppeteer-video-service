@@ -275,6 +275,12 @@ interface PixelDimensions {
 export interface ScreencastRecorderInit {
   /** Bounds a spool sink's growth and tells the recorder when to stop. */
   readonly budget?: SegmentBudget
+  /**
+   * When true, spool promotion requests are remembered until `markStarted()`
+   * commits startup, so a failed start never spawns an encoder or reserves an
+   * output path.
+   */
+  readonly deferPromotion?: boolean
   /** How to continue a spool as live encoding, and what that needs. */
   readonly promotion?: {
     readonly dependencies: SpoolPromotionDependencies
@@ -321,6 +327,8 @@ export class ScreencastRecorder {
   private readonly budget: SegmentBudget | undefined
   private readonly promotionSetup: ScreencastRecorderInit['promotion']
   private promotion: SpoolPromotion | undefined
+  private promotionAllowed: boolean
+  private promotionPending = false
   private readonly fps: number
   // Output frames per second: capture positions are spaced `1 / fps` apart
   // in capture time and `1 / playbackRate` apart in the video.
@@ -335,7 +343,9 @@ export class ScreencastRecorder {
   // Distinct frames referenced by pending blocks, with their block counts.
   private readonly pendingFrames = new Map<ReceivedFrame, number>()
   private aborting: Promise<void> | undefined
+  private captureLostAt: number | undefined
   private detaching: Promise<void> | undefined
+  private readonly sessionDetachListeners = new Set<() => void>()
   private emitted = 0
   private firstReceivedAt: number | undefined
   private firstTimestamp = 0
@@ -373,6 +383,7 @@ export class ScreencastRecorder {
     this.sink = init.sink
     this.budget = init.budget
     this.promotionSetup = init.promotion
+    this.promotionAllowed = !init.deferPromotion
     this.fps = init.fps
     this.playbackRate = init.fps * (init.speed ?? 1)
     this.monotonicNow = init.monotonicNow
@@ -425,6 +436,92 @@ export class ScreencastRecorder {
       pendingBlocks: this.pending.length,
       pendingBytes: this.retainedBytes(),
     }
+  }
+
+  /**
+   * Commits startup after `Page.startScreencast` and the first-frame wait
+   * succeed, starting any spool promotion that was requested during startup.
+   */
+  markStarted(): void {
+    this.sink.markStarted()
+    if (this.promotionAllowed) {
+      return
+    }
+    this.promotionAllowed = true
+    if (this.promotionPending) {
+      this.promote()
+    }
+  }
+
+  /**
+   * Freezes capture at the moment the recorded page closes or its CDP session
+   * or browser disconnects, so `stop()` ends the timeline at loss instead of
+   * padding the held frame until teardown.
+   */
+  markCaptureLost(incompleteReason?: string): boolean {
+    if (this.stopping !== undefined || this.aborting !== undefined) {
+      return false
+    }
+    if (this.captureLostAt === undefined && !this.stopped) {
+      this.captureLostAt = this.monotonicNow()
+      this.stopCapturing()
+    }
+    if (incompleteReason) {
+      this.markIncomplete(incompleteReason)
+    }
+    return true
+  }
+
+  /** Marks the recording incomplete unless it is already aborted or failed. */
+  markIncomplete(reason: string): void {
+    if (this.aborting !== undefined || this.incomplete) {
+      return
+    }
+    this.incomplete = reason
+  }
+
+  /**
+   * Observes unexpected detachment of this recorder's CDP session.
+   * Detaches requested by `stop()` or `abort()` are ignored.
+   */
+  observeSessionDetach(onDetach: () => void): () => void {
+    let active = true
+    const notify = (): void => {
+      if (
+        !active ||
+        this.stopping !== undefined ||
+        this.aborting !== undefined ||
+        this.detaching !== undefined
+      ) {
+        return
+      }
+      active = false
+      cleanup()
+      onDetach()
+    }
+    const connection = this.session.connection?.()
+    const onConnectionSessionDetached = (detached: CDPSession): void => {
+      if (detached === this.session) {
+        notify()
+      }
+    }
+    const sessionEmitter = this.session as unknown as {
+      off?: (event: string, listener: () => void) => void
+      on?: (event: string, listener: () => void) => void
+    }
+    const cleanup = (): void => {
+      active = false
+      this.sessionDetachListeners.delete(notify)
+      connection?.off('sessiondetached', onConnectionSessionDetached)
+      sessionEmitter.off?.('disconnected', notify)
+    }
+    this.sessionDetachListeners.add(notify)
+    connection?.on('sessiondetached', onConnectionSessionDetached)
+    sessionEmitter.on?.('disconnected', notify)
+    if (this.session.detached) {
+      this.clock.queueMicrotask(notify)
+    }
+    return cleanup
   }
 
   /** Resolves once the first frame arrives or the wait for it times out. */
@@ -509,6 +606,7 @@ export class ScreencastRecorder {
 
   private stopCapturing(): void {
     this.stopped = true
+    this.promotionPending = false
     this.stopHolding()
     this.session.off('Page.screencastFrame', this.onFrame)
     // No frame can follow: a stop waiting for one goes on at once.
@@ -532,7 +630,9 @@ export class ScreencastRecorder {
   private watchBudget(): void {
     this.budget?.attach({
       isSpooling: () =>
-        this.sink.kind === 'spool' && this.promotion?.state !== 'replaying',
+        this.sink.kind === 'spool' &&
+        !this.promotionPending &&
+        this.promotion?.state !== 'replaying',
       promote: () => {
         this.promote()
       },
@@ -566,6 +666,11 @@ export class ScreencastRecorder {
     ) {
       return
     }
+    if (!this.promotionAllowed) {
+      this.promotionPending = true
+      return
+    }
+    this.promotionPending = false
     this.promotion = new SpoolPromotion(
       sink,
       setup.plan,
@@ -629,7 +734,13 @@ export class ScreencastRecorder {
   private readonly onFrame = (event: ScreencastFrameEvent): void => {
     void this.session
       .send('Page.screencastFrameAck', { sessionId: event.sessionId })
-      .catch(() => undefined)
+      .catch(() => {
+        if (this.session.detached) {
+          for (const listener of [...this.sessionDetachListeners]) {
+            listener()
+          }
+        }
+      })
     // Every event is acknowledged, but only a frame taken into the capture
     // counts toward a stop's wait: one without a usable timestamp is dropped,
     // and an overload or a limit ends the wait itself.
@@ -707,11 +818,14 @@ export class ScreencastRecorder {
     if (tailFrame) {
       await this.awaitTailFrame()
     }
-    // Stopping the screencast flushes frames already in flight.
-    await Promise.race([
-      this.session.send('Page.stopScreencast').catch(() => undefined),
-      this.cancelled.promise,
-    ])
+    // Stopping the screencast flushes frames already in flight. Skip the CDP
+    // round-trip once capture was already lost or the session detached.
+    if (this.captureLostAt === undefined && !this.session.detached) {
+      await Promise.race([
+        this.session.send('Page.stopScreencast').catch(() => undefined),
+        this.cancelled.promise,
+      ])
+    }
     if (await this.wasAborted()) {
       return
     }
@@ -722,15 +836,17 @@ export class ScreencastRecorder {
       // Show the final frame at least once, from where it starts. End markers
       // written before it would show it in the previous frame's span.
       let end = this.latestEmitted ? 0 : this.emitted + 1
-      if (capturing) {
-        // Hold the final frame until now. A frame Chrome delivered late must
-        // not end the video before the capture's elapsed time. Only stop uses
-        // that bound: applied while capturing, it would run the timeline ahead
-        // of late frames and drop them. Capture that stopped early ends there.
+      const endAt = capturing ? this.monotonicNow() : this.captureLostAt
+      if (endAt !== undefined) {
+        // Hold the final frame until stop (or the moment capture was lost). A
+        // frame Chrome delivered late must not end the video before the
+        // capture's elapsed time. Only stop uses that bound: applied while
+        // capturing, it would run the timeline ahead of late frames and drop
+        // them. Capture that stopped at an overload or disk limit ends there.
         end = Math.max(
           end,
-          this.heldPosition(latest, 0),
-          this.gridPosition((this.monotonicNow() - firstReceivedAt) / 1_000),
+          this.heldPosition(latest, 0, endAt),
+          this.gridPosition((endAt - firstReceivedAt) / 1_000),
         )
       }
       this.fillTo(latest, end)
@@ -746,6 +862,9 @@ export class ScreencastRecorder {
     // Give a cancelled replay time to finish its encoder cleanup, or a
     // switched one to delete its spool, before the recording is stopped.
     await Promise.race([promotion, this.cancelled.promise])
+    if (await this.wasAborted()) {
+      return
+    }
     await Promise.race([this.sink.end(), this.cancelled.promise])
     if (await this.wasAborted()) {
       return
@@ -842,10 +961,14 @@ export class ScreencastRecorder {
     this.fillTo(latest, this.heldPosition(latest, HOLD_LAG_SECONDS))
   }
 
-  // Where the held frame ends now, measured on the local clock so a remote
+  // Where the held frame ends at `now`, measured on the local clock so a remote
   // browser's clock cannot skew the recording's length.
-  private heldPosition(frame: ReceivedFrame, lagSeconds: number): number {
-    const heldSeconds = (this.monotonicNow() - frame.receivedAt) / 1_000
+  private heldPosition(
+    frame: ReceivedFrame,
+    lagSeconds: number,
+    now = this.monotonicNow(),
+  ): number {
+    const heldSeconds = (now - frame.receivedAt) / 1_000
     return this.gridPosition(frame.elapsedSeconds + heldSeconds - lagSeconds)
   }
 
@@ -1083,6 +1206,7 @@ export const recordScreencast = async (
   const promotion = planPromotion(sink, options, clock, dependencies)
   let session: CDPSession | undefined
   let recorder: ScreencastRecorder | undefined
+  let stopWatchingStartupDetach: (() => void) | undefined
   let abandoned = false
   let timer: NodeJS.Timeout | undefined
   const cancelled = Promise.withResolvers<never>()
@@ -1094,11 +1218,25 @@ export const recordScreencast = async (
   const onPageClosed = (): void => {
     cancel(new Error('Page closed during screencast startup'))
   }
+  const browser =
+    typeof page.browser === 'function' ? page.browser() : undefined
+  const onBrowserDisconnected = (): void => {
+    cancel(new Error('Browser disconnected during screencast startup'))
+  }
   const checkStartup = (): void => {
     // Promise.race can prefer a ready success over a failure observed in the
     // same turn. Never advance startup or hand off a known cancelled recorder.
     if (cancellationError) {
       throw cancellationError
+    }
+    if (page.isClosed?.()) {
+      throw new Error('Page closed during screencast startup')
+    }
+    if (browser?.connected === false) {
+      throw new Error('Browser disconnected during screencast startup')
+    }
+    if (session?.detached) {
+      throw new Error('CDP session detached during screencast startup')
     }
     sink.throwIfFailed()
   }
@@ -1108,7 +1246,10 @@ export const recordScreencast = async (
   // Observe failures before any asynchronous startup operation can settle.
   const interrupted = Promise.race([sinkFailed, cancelled.promise])
   void interrupted.catch(() => undefined)
-  page.once?.('close', onPageClosed)
+  // Puppeteer's once wraps the callback, so off cannot remove it by its
+  // original identity. Keep both subscriptions scoped to the startup try/finally.
+  page.on?.('close', onPageClosed)
+  browser?.on?.('disconnected', onBrowserDisconnected)
   try {
     // The encoder has spawned, or the spool file is open. Bound that wait:
     // a stalled file open would otherwise attach to the page long after the
@@ -1147,6 +1288,7 @@ export const recordScreencast = async (
       ...(promotion ? { promotion } : {}),
       canvas,
       clock,
+      deferPromotion: true,
       fps: options.fps,
       speed: options.speed,
       monotonicNow: dependencies.monotonicNow ?? (() => performance.now()),
@@ -1155,6 +1297,9 @@ export const recordScreencast = async (
         : {}),
       session,
       sink,
+    })
+    stopWatchingStartupDetach = recorder.observeSessionDetach(() => {
+      cancel(new Error('CDP session detached during screencast startup'))
     })
     await Promise.race([
       session.send('Page.startScreencast', {
@@ -1173,7 +1318,9 @@ export const recordScreencast = async (
     timer = undefined
     await Promise.race([recorder.waitForFirstFrame(clock), interrupted])
     checkStartup()
-    sink.markStarted()
+    stopWatchingStartupDetach()
+    stopWatchingStartupDetach = undefined
+    recorder.markStarted()
     return recorder
   } catch (error) {
     abandoned = true
@@ -1215,10 +1362,12 @@ export const recordScreencast = async (
     }
     throw error
   } finally {
+    stopWatchingStartupDetach?.()
     if (timer) {
       clock.clearTimeout(timer)
     }
     page.off?.('close', onPageClosed)
+    browser?.off?.('disconnected', onBrowserDisconnected)
   }
 }
 

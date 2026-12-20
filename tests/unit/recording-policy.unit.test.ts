@@ -405,11 +405,13 @@ describe('recording policy', () => {
           processing: { format: 'mp4', transcode: { enabled: true } },
         }).options.processing,
         processingFailure: 'Transcode failed',
+        processingOperation: 'transcode',
         tabs,
       }),
     ).toEqual({
       decision: 'failed',
       paths: ['part1.webm'],
+      processingOperation: 'transcode',
       processingOutcome: 'failed',
       reason: 'Transcode failed',
       result: 'failed',

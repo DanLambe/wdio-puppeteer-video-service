@@ -21,6 +21,24 @@ import { describeError } from './normalization.js'
 import * as artifactPaths from './paths.js'
 import * as postProcess from './post-process.js'
 
+export type MergeOutcome =
+  | Readonly<{ kind: 'completed' | 'queued' | 'skipped' }>
+  | Readonly<{ kind: 'failed'; reason: string }>
+
+interface MergeInputInspection {
+  readonly empty: readonly string[]
+  readonly missing: readonly string[]
+  readonly ok: boolean
+  readonly surviving: readonly string[]
+  readonly unreadable: readonly string[]
+  readonly valid: readonly string[]
+}
+
+type MergeSegmentSelection =
+  | Readonly<{ kind: 'none' }>
+  | Readonly<{ kind: 'failed'; reason: string }>
+  | Readonly<{ kind: 'ready'; segmentPaths: string[] }>
+
 export interface RecordingMediaCoordinatorOptions {
   readonly captureSession: CaptureSession
   /** Paces retries of a locked file's removal; the system's by default. */
@@ -135,19 +153,16 @@ export class RecordingMediaCoordinator {
     }
   }
 
-  queueDeferredMerge(): void {
+  queueDeferredMerge(): MergeOutcome {
     const currentTestSlug = this.captureSession.currentTestSlug
-    if (!currentTestSlug) {
-      return
+    const selection = this.resolveCurrentMergeSegments('deferred merge')
+    if (selection.kind === 'failed') {
+      return { kind: 'failed', reason: selection.reason }
     }
-
-    const segmentPaths = artifactPaths.collectCurrentTestSegmentPaths(
-      currentTestSlug,
-      this.captureSession.recordedPaths,
-    )
-    if (segmentPaths.length === 0) {
-      return
+    if (!currentTestSlug || selection.kind === 'none') {
+      return { kind: 'skipped' }
     }
+    const { segmentPaths } = selection
 
     const mergedFormat = artifactPaths.resolveMergeFormat(
       segmentPaths,
@@ -157,7 +172,7 @@ export class RecordingMediaCoordinator {
       },
     )
     if (!mergedFormat) {
-      return
+      return { kind: 'skipped' }
     }
 
     const mergeTask = postProcess.createDeferredMergeTask({
@@ -185,21 +200,19 @@ export class RecordingMediaCoordinator {
       'debug',
       `[WdioPuppeteerVideoService] Queued deferred merge for ${segmentPaths.length} segments into ${mergeTask.mergedPath}.`,
     )
+    return { kind: 'queued' }
   }
 
-  async mergeCurrentSegments(): Promise<void> {
+  async mergeCurrentSegments(): Promise<MergeOutcome> {
     const currentTestSlug = this.captureSession.currentTestSlug
-    if (!currentTestSlug) {
-      return
+    const selection = this.resolveCurrentMergeSegments('merge')
+    if (selection.kind === 'failed') {
+      return { kind: 'failed', reason: selection.reason }
     }
-
-    const segmentPaths = artifactPaths.collectCurrentTestSegmentPaths(
-      currentTestSlug,
-      this.captureSession.recordedPaths,
-    )
-    if (segmentPaths.length === 0) {
-      return
+    if (!currentTestSlug || selection.kind === 'none') {
+      return { kind: 'skipped' }
     }
+    const { segmentPaths } = selection
 
     const mergedFormat = artifactPaths.resolveMergeFormat(
       segmentPaths,
@@ -209,7 +222,19 @@ export class RecordingMediaCoordinator {
       },
     )
     if (!mergedFormat) {
-      return
+      return { kind: 'skipped' }
+    }
+
+    const inspection = await this.inspectMergeInputs(segmentPaths)
+    if (!inspection.ok) {
+      this.pruneInvalidPaths(inspection)
+      const reason = formatInvalidMergeMessage(
+        'Merge',
+        inspection,
+        segmentPaths.length,
+      )
+      this.mediaPipeline.reportFailure(reason)
+      return { kind: 'failed', reason }
     }
 
     const mergedPath = artifactPaths.getMergedOutputPath(
@@ -230,10 +255,11 @@ export class RecordingMediaCoordinator {
       ffmpegOperation: 'segment merge',
     })
     if (!publishedMergedPath) {
-      this.mediaPipeline.reportFailure(
-        `Merge failed, keeping ${segmentPaths.length.toString()} original segment(s).`,
-      )
-      return
+      const afterFailure = await this.inspectMergeInputs(segmentPaths)
+      this.pruneInvalidPaths(afterFailure)
+      const reason = `Merge failed, keeping ${afterFailure.surviving.length.toString()} original segment(s).`
+      this.mediaPipeline.reportFailure(reason)
+      return { kind: 'failed', reason }
     }
 
     this.captureSession.addRecordedPath(publishedMergedPath)
@@ -242,22 +268,123 @@ export class RecordingMediaCoordinator {
         this.captureSession.deleteRecordedPath(segmentPath)
       }
     }
+    return { kind: 'completed' }
+  }
+
+  private resolveCurrentMergeSegments(
+    operationName: 'deferred merge' | 'merge',
+  ): MergeSegmentSelection {
+    const currentTestSlug = this.captureSession.currentTestSlug
+    if (!currentTestSlug) {
+      return { kind: 'none' }
+    }
+
+    const missingParts = this.captureSession.missingSegmentParts
+    const ownedSegments = this.captureSession.retainedSegments
+    if (missingParts.length > 0) {
+      const label =
+        operationName === 'deferred merge' ? 'Deferred merge' : 'Merge'
+      const reason = `${label} skipped because expected segment part(s) ${missingParts.join(', ')} are missing, keeping ${ownedSegments.length.toString()} original segment(s).`
+      this.mediaPipeline.reportFailure(reason)
+      return { kind: 'failed', reason }
+    }
+
+    const segmentPaths =
+      ownedSegments.length > 0
+        ? ownedSegments.map((segment) => segment.path)
+        : artifactPaths.collectCurrentTestSegmentPaths(
+            currentTestSlug,
+            this.captureSession.recordedPaths,
+          )
+    if (segmentPaths.length === 0) {
+      return { kind: 'none' }
+    }
+    return { kind: 'ready', segmentPaths }
+  }
+
+  private pruneInvalidPaths(inspection: MergeInputInspection): void {
+    for (const filePath of [...inspection.missing, ...inspection.empty]) {
+      this.captureSession.deleteRecordedPath(filePath)
+    }
+  }
+
+  private async inspectMergeInputs(
+    paths: readonly string[],
+  ): Promise<MergeInputInspection> {
+    const empty: string[] = []
+    const missing: string[] = []
+    const unreadable: string[] = []
+    const valid: string[] = []
+    const surviving: string[] = []
+
+    const results = await Promise.all(
+      paths.map(async (filePath) => {
+        try {
+          const stats = await this.fileSystem.stat(filePath)
+          return (stats.size ?? 0) > 0
+            ? { filePath, status: 'valid' as const }
+            : { filePath, status: 'empty' as const }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            return { filePath, status: 'missing' as const }
+          }
+          return { filePath, status: 'unreadable' as const }
+        }
+      }),
+    )
+
+    for (const result of results) {
+      switch (result.status) {
+        case 'valid':
+          valid.push(result.filePath)
+          surviving.push(result.filePath)
+          break
+        case 'empty':
+          empty.push(result.filePath)
+          break
+        case 'missing':
+          missing.push(result.filePath)
+          break
+        case 'unreadable':
+          unreadable.push(result.filePath)
+          surviving.push(result.filePath)
+          break
+      }
+    }
+
+    return {
+      empty,
+      missing,
+      ok: empty.length === 0 && missing.length === 0 && unreadable.length === 0,
+      surviving,
+      unreadable,
+      valid,
+    }
   }
 
   /** Processes a stopped segment of a recording that is being kept. */
-  async finalizeSegment(segment: ActiveSegment): Promise<void> {
+  async finalizeSegment(
+    segment: ActiveSegment,
+    held?: Pick<HeldSegment, 'part' | 'tab'>,
+  ): Promise<void> {
     let recordedSize: number
     try {
       const stats = await this.fileSystem.stat(segment.recordingPath)
       recordedSize = stats.size ?? 0
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        if (held) {
+          this.captureSession.markSegmentMissing(held.part)
+        }
         this.mediaPipeline.reportFailure(
           `Recording file is missing: ${segment.recordingPath}`,
         )
         return
       }
-      this.captureSession.addRecordedPath(segment.recordingPath)
+      this.recordRetainedSegment(segment.recordingPath, held)
+      if (held) {
+        this.captureSession.markSegmentMissing(held.part)
+      }
       this.mediaPipeline.reportFailure(
         `Failed to inspect recording file, preserving the original capture: ${segment.recordingPath}. ${describeError(error)}`,
       )
@@ -265,6 +392,9 @@ export class RecordingMediaCoordinator {
     }
 
     if (recordedSize === 0) {
+      if (held) {
+        this.captureSession.markSegmentMissing(held.part)
+      }
       this.log(
         'warn',
         `[WdioPuppeteerVideoService] Recording file is empty: ${segment.recordingPath}`,
@@ -276,16 +406,16 @@ export class RecordingMediaCoordinator {
     }
 
     if (!segment.transcode) {
-      this.captureSession.addRecordedPath(segment.outputPath)
+      this.recordRetainedSegment(segment.outputPath, held)
       return
     }
 
     if (this.shouldDefer) {
-      this.queueSegmentTranscode(segment)
+      this.queueSegmentTranscode(segment, held)
       return
     }
 
-    await this.transcodeSegment(segment)
+    await this.transcodeSegment(segment, held)
   }
 
   async flush(): Promise<void> {
@@ -370,6 +500,25 @@ export class RecordingMediaCoordinator {
   }
 
   async executeMerge(task: DeferredMergeTask): Promise<void> {
+    const inspection = await this.inspectMergeInputs(task.segmentPaths)
+    if (!inspection.ok) {
+      const reason =
+        inspection.missing.length > 0
+          ? 'deferred-merge-input-missing'
+          : inspection.empty.length > 0
+            ? 'deferred-merge-input-empty'
+            : 'deferred-merge-input-unreadable'
+      await this.completeInvalidMergeInput(task, inspection.surviving, reason)
+      this.mediaPipeline.reportFailure(
+        formatInvalidMergeMessage(
+          'Deferred merge',
+          inspection,
+          task.segmentPaths.length,
+        ),
+      )
+      return
+    }
+
     const mergedPath = await this.mediaPipeline.merge({
       segmentPaths: task.segmentPaths,
       mergedPath: task.mergedPath,
@@ -381,9 +530,10 @@ export class RecordingMediaCoordinator {
       },
     })
     if (!mergedPath) {
-      await this.completeFailedMerge(task)
+      const afterFailure = await this.inspectMergeInputs(task.segmentPaths)
+      await this.completeFailedMerge(task, afterFailure.surviving)
       this.mediaPipeline.reportFailure(
-        `Deferred merge failed, keeping ${task.segmentPaths.length.toString()} original segment(s).`,
+        `Deferred merge failed, keeping ${afterFailure.surviving.length.toString()} original segment(s).`,
       )
       return
     }
@@ -425,8 +575,22 @@ export class RecordingMediaCoordinator {
     this.tasks.push(...filteredTasks)
   }
 
-  private queueSegmentTranscode(segment: ActiveSegment): void {
-    this.captureSession.addRecordedPath(segment.recordingPath)
+  private recordRetainedSegment(
+    filePath: string,
+    held?: Pick<HeldSegment, 'part' | 'tab'>,
+  ): void {
+    if (held) {
+      this.captureSession.retainSegment(held, filePath)
+      return
+    }
+    this.captureSession.addRecordedPath(filePath)
+  }
+
+  private queueSegmentTranscode(
+    segment: ActiveSegment,
+    held?: Pick<HeldSegment, 'part' | 'tab'>,
+  ): void {
+    this.recordRetainedSegment(segment.recordingPath, held)
     if (this.options.processing.merge.enabled) {
       // The merge transcodes its output instead.
       return
@@ -451,7 +615,10 @@ export class RecordingMediaCoordinator {
     )
   }
 
-  private async transcodeSegment(segment: ActiveSegment): Promise<void> {
+  private async transcodeSegment(
+    segment: ActiveSegment,
+    held?: Pick<HeldSegment, 'part' | 'tab'>,
+  ): Promise<void> {
     const transcodedPath = await this.mediaPipeline.transcode({
       deleteOriginal: segment.transcodeOptions.deleteOriginal,
       ...(segment.transcodeOptions.ffmpegArgs === undefined
@@ -462,7 +629,7 @@ export class RecordingMediaCoordinator {
     })
     if (transcodedPath) {
       segment.outputPath = transcodedPath
-      this.captureSession.addRecordedPath(transcodedPath)
+      this.recordRetainedSegment(transcodedPath, held)
       return
     }
 
@@ -470,7 +637,7 @@ export class RecordingMediaCoordinator {
       'warn',
       `[WdioPuppeteerVideoService] Transcode failed, keeping original recording: ${segment.recordingPath}`,
     )
-    this.captureSession.addRecordedPath(segment.recordingPath)
+    this.recordRetainedSegment(segment.recordingPath, held)
     this.mediaPipeline.reportFailure(
       `Transcode failed, keeping original recording: ${segment.recordingPath}`,
       true,
@@ -551,11 +718,32 @@ export class RecordingMediaCoordinator {
     }
     await this.getManifestRecorder()?.completeDeferred(task.manifestEntryId, {
       decision: 'failed',
-      paths: [task.inputPath],
+      paths: [],
       reason: 'deferred-transcode-input-missing',
       processingOutcome: 'failed',
       processingOperation: 'transcode',
       ...(replaces ? { replaces } : {}),
+    })
+  }
+
+  private async completeInvalidMergeInput(
+    task: DeferredMergeTask,
+    survivingPaths: readonly string[],
+    reason:
+      | 'deferred-merge-input-empty'
+      | 'deferred-merge-input-missing'
+      | 'deferred-merge-input-unreadable',
+  ): Promise<void> {
+    this.settledTasks.add(task)
+    if (!task.manifestEntryId) {
+      return
+    }
+    await this.getManifestRecorder()?.completeDeferred(task.manifestEntryId, {
+      decision: 'failed',
+      paths: [...survivingPaths],
+      reason,
+      processingOutcome: 'failed',
+      processingOperation: 'merge',
     })
   }
 
@@ -595,14 +783,17 @@ export class RecordingMediaCoordinator {
     })
   }
 
-  private async completeFailedMerge(task: DeferredMergeTask): Promise<void> {
+  private async completeFailedMerge(
+    task: DeferredMergeTask,
+    survivingPaths: readonly string[],
+  ): Promise<void> {
     this.settledTasks.add(task)
     if (!task.manifestEntryId) {
       return
     }
     await this.getManifestRecorder()?.completeDeferred(task.manifestEntryId, {
-      decision: 'recorded',
-      paths: task.segmentPaths,
+      decision: survivingPaths.length > 0 ? 'recorded' : 'failed',
+      paths: [...survivingPaths],
       reason: 'deferred-merge-failed-segments-preserved',
       processingOutcome: 'failed',
       processingOperation: 'merge',
@@ -647,6 +838,25 @@ const createFollowUpTranscodeTask = (
     : { ffmpegArgs: transcode.ffmpegArgs }),
   ...(task.manifestEntryId ? { manifestEntryId: task.manifestEntryId } : {}),
 })
+
+const formatInvalidMergeMessage = (
+  label: 'Deferred merge' | 'Merge',
+  inspection: MergeInputInspection,
+  expectedCount: number,
+): string => {
+  const problems: string[] = []
+  if (inspection.missing.length > 0) {
+    problems.push(`${inspection.missing.length.toString()} missing`)
+  }
+  if (inspection.empty.length > 0) {
+    problems.push(`${inspection.empty.length.toString()} empty`)
+  }
+  if (inspection.unreadable.length > 0) {
+    problems.push(`${inspection.unreadable.length.toString()} unreadable`)
+  }
+  const suffix = problems.length > 0 ? problems.join(', ') : 'invalid'
+  return `${label} failed because expected segment(s) are ${suffix}, keeping ${inspection.surviving.length.toString()} of ${expectedCount.toString()} original segment(s).`
+}
 
 const taskTouchesPaths = (
   task: DeferredPostProcessTask,

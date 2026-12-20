@@ -303,16 +303,105 @@ describe('worker runtime hook sequencing', () => {
     await harness.worker.afterSession()
   })
 
-  it('does not rebind the session when reload teardown fails', async () => {
+  it('rebinds the reloaded session, preserves worker state, and rethrows when reload teardown fails', async () => {
     const harness = createHarness()
+    await initializeWorker(harness.worker)
+    await harness.worker.beforeCommand('deleteSession')
     const failure = new Error('reload teardown failed')
     harness.flushMedia.mockRejectedValueOnce(failure)
     const sessionId = vi.spyOn(RecordingController.prototype, 'setSessionId')
+    const resetConnection = vi.spyOn(
+      PuppeteerCaptureEngine.prototype,
+      'resetConnection',
+    )
+    const manifestSession = vi.spyOn(
+      ManifestWorkerRecorder.prototype,
+      'configureSession',
+    )
 
     await expect(harness.worker.onReload('old', 'new')).rejects.toBe(failure)
-    expect(sessionId).not.toHaveBeenCalled()
+    expect(sessionId).toHaveBeenCalledExactlyOnceWith('new')
+    expect(resetConnection).toHaveBeenCalledOnce()
+    expect(manifestSession).toHaveBeenCalledWith({
+      sessionId: 'new',
+      browserName: 'chrome',
+      browserVersion: '152',
+      protocol: 'unsupported',
+    })
+    expect(harness.resume).toHaveBeenCalled()
     expect(harness.release).toHaveBeenCalledOnce()
+    expect(harness.coordinator.resetWorkerState).not.toHaveBeenCalled()
+    // Commands in the reloaded session are routed again instead of staying
+    // stuck behind the prior session's `deleteSession`.
+    const beforeWindow = vi
+      .spyOn(RecordingController.prototype, 'beforeWindowCommand')
+      .mockResolvedValue(undefined)
+    await harness.worker.beforeCommand('closeWindow')
+    expect(beforeWindow).toHaveBeenCalledWith('closeWindow')
     await expect(harness.worker.afterSession()).resolves.toBeUndefined()
+  })
+
+  it('clears per-session connection failure on reload while retaining persistent worker restrictions', async () => {
+    const connectError = new Error('transient CDP connection failure')
+    const writeLog = vi.fn()
+    const worker = new WdioPuppeteerVideoWorkerRuntime(
+      { logLevel: 'trace' },
+      undefined,
+      undefined,
+      {
+        connectPuppeteer: async () => {
+          throw connectError
+        },
+        fileSystem: { ...nodeFileSystem, mkdir: vi.fn(async () => {}) },
+        writeLog,
+      },
+    )
+    const browser = {
+      capabilities: { browserName: 'chrome', browserVersion: '152' },
+      isMultiRemote: false,
+      options: { logLevel: 'warn' },
+      sessionId: 'session-1',
+    } as never
+    await worker.before({}, ['test.spec.ts'], browser)
+    const internal = worker as unknown as {
+      _captureEngine: PuppeteerCaptureEngine
+      _recordingDisabledReason: string | undefined
+    }
+    // Trigger per-session connection failure via preparePage -> connectPuppeteer.
+    await internal._captureEngine.preparePage()
+    expect(internal._recordingDisabledReason).toContain(
+      'transient CDP connection failure',
+    )
+
+    await worker.onReload('session-1', 'session-2')
+    expect(internal._recordingDisabledReason).toBeUndefined()
+
+    // Persistent worker restriction (unavailable output directory) survives reload.
+    const persistentWorker = new WdioPuppeteerVideoWorkerRuntime(
+      { logLevel: 'trace' },
+      undefined,
+      undefined,
+      {
+        fileSystem: {
+          ...nodeFileSystem,
+          mkdir: vi.fn(async () => {
+            throw new Error('EACCES')
+          }),
+        },
+        writeLog,
+      },
+    )
+    await persistentWorker.before({}, ['test.spec.ts'], browser)
+    const persistentInternal = persistentWorker as unknown as {
+      _recordingDisabledReason: string | undefined
+    }
+    expect(persistentInternal._recordingDisabledReason).toBe(
+      'output directory is unavailable',
+    )
+    await persistentWorker.onReload('session-1', 'session-2')
+    expect(persistentInternal._recordingDisabledReason).toBe(
+      'output directory is unavailable',
+    )
   })
 
   it('releases held capacity even when final process cleanup fails', async () => {

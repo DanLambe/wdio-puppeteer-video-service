@@ -811,4 +811,88 @@ describe('worker recording coordinator', () => {
     expect(harness.starts[0]?.retryCount).toBe(2)
     expect(harness.manifest.attempts).toEqual([3])
   })
+
+  it('records warn-only merge processing failures in the manifest without throwing', async () => {
+    const harness = createHarness(
+      {
+        failurePolicy: 'warn',
+        processing: { merge: { enabled: true } },
+      },
+      {
+        finalization: {
+          deferred: false,
+          paths: ['part1.webm'],
+          processingFailure: {
+            error: new Error('Merge failed, keeping 1 original segment(s).'),
+            operation: 'merge',
+            warnOnly: true,
+          },
+        },
+      },
+    )
+
+    await harness.coordinator.beginEntity(createEntity('warn merge'))
+    await expect(
+      harness.coordinator.endEntity({
+        manifestResult: 'passed',
+        passed: true,
+      }),
+    ).resolves.toBeUndefined()
+
+    expect(harness.manifest.completed.at(-1)).toMatchObject({
+      decision: 'failed',
+      paths: ['part1.webm'],
+      processingOperation: 'merge',
+      processingOutcome: 'failed',
+      reason: 'Merge failed, keeping 1 original segment(s).',
+    })
+  })
+
+  it('records error-policy merge failures, attaches surviving evidence, resets, and rejects', async () => {
+    const mergeError = new Error('Merge failed, keeping 1 original segment(s).')
+    const tabs = new Map([
+      [1, { contextId: 'tab-a', ordinal: 1, reason: 'start' as const }],
+    ])
+    const harness = createHarness(
+      {
+        failurePolicy: 'error',
+        processing: { merge: { enabled: true } },
+        recording: { retain: 'all' },
+      },
+      {
+        finalization: {
+          deferred: false,
+          paths: ['part1.webm'],
+          processingFailure: {
+            error: mergeError,
+            operation: 'merge',
+          },
+          tabs,
+        },
+      },
+    )
+
+    await harness.coordinator.beginEntity(createEntity('error merge'))
+    await expect(
+      harness.coordinator.endEntity({
+        manifestResult: 'passed',
+        passed: true,
+      }),
+    ).rejects.toBe(mergeError)
+
+    expect(harness.manifest.completed.at(-1)).toEqual({
+      decision: 'failed',
+      paths: ['part1.webm'],
+      processingOperation: 'merge',
+      processingOutcome: 'failed',
+      reason: 'Merge failed, keeping 1 original segment(s).',
+      result: 'passed',
+      tabs,
+    })
+    expect(harness.events.slice(-3)).toEqual([
+      'manifest:complete',
+      'allure:attach:part1.webm:true',
+      'media:reset',
+    ])
+  })
 })

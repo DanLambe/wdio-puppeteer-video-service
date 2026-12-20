@@ -2,10 +2,13 @@ import { EventEmitter } from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { CDPSession, Page } from 'puppeteer-core'
+import {
+  type CDPSession,
+  type Page,
+  EventEmitter as PuppeteerEventEmitter,
+} from 'puppeteer-core'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ClockBoundary } from '../../src/service/boundaries.js'
-import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
 import {
   recordScreencast,
   type ScreencastRecorder,
@@ -328,31 +331,63 @@ const labels = (bytes: Buffer): string[] => {
 }
 
 describe('a recorder across a promotion', () => {
-  it.each([true, false])(
-    'handles a startup failure after switching to a promoted encoder (closed=%s)',
-    async (closed) => {
-      const session = createSession()
-      const switched = Promise.withResolvers<void>()
-      const failure = new Error('Target closed during startScreencast')
-      Object.assign(session, {
-        async send(method: string) {
-          if (method === 'Page.startScreencast') {
-            await switched.promise
-            throw failure
-          }
-          return {}
-        },
+  it('releases Puppeteer startup listeners on a reused page and browser', async () => {
+    const browser = new PuppeteerEventEmitter()
+    const page = Object.assign(new PuppeteerEventEmitter(), {
+      browser: () => browser,
+      viewport: () => null,
+      evaluate: async () => ({ devicePixelRatio: 1, height: 720, width: 1280 }),
+      createCDPSession: async () => createSession(),
+    })
+    const existing = vi.fn()
+    page.on('close', existing)
+    browser.on('disconnected', existing)
+    for (let part = 1; part <= 2; part += 1) {
+      const recorder = await recordScreencast(page as unknown as Page, {
+        ffmpegPath: 'ffmpeg',
+        format: 'webm',
+        fps: 10,
+        quality: 30,
+        scale: 1,
+        speed: 1,
+        spoolPath: path.join(directory, `part${part}.mkv`),
       })
-      const output = path.join(directory, 'segment_run2.webm')
-      const warn = vi.fn()
-      const remove = vi.fn(async (file: string) => {
-        await fs.unlink(file)
-        if (file === spoolPath()) {
-          switched.resolve()
+      await recorder.stop({ tailFrame: false })
+      expect(page.listenerCount('close')).toBe(1)
+      expect(browser.listenerCount('disconnected')).toBe(1)
+    }
+  })
+
+  it('defers promotion until startup commits and leaves zero reserved outputs on CDP start failure', async () => {
+    const session = createSession()
+    let startedCdp = false
+    const failure = new Error('Target closed during startScreencast')
+    Object.assign(session, {
+      async send(method: string) {
+        if (method === 'Page.startScreencast') {
+          startedCdp = true
+          // Yield enough turns for SpoolBudget.begin() free-space sampling to resolve.
+          await settle(4)
+          throw failure
         }
-      })
-      await fs.mkdir(path.dirname(spoolPath()), { recursive: true })
-      const starting = recordScreencast(
+        return {}
+      },
+    })
+    const reserveOutput = vi.fn(async (planned: string) => {
+      await fs.writeFile(planned, 'reserved')
+      return planned
+    })
+    const spawnProcess = vi.fn((_command: string, args: string[]) => {
+      return createFakeFfmpegProcess(args).child
+    })
+    const remove = vi.fn(async (file: string) => {
+      await fs.rm(file, { force: true })
+    })
+    const warn = vi.fn()
+    await fs.mkdir(path.dirname(spoolPath()), { recursive: true })
+
+    await expect(
+      recordScreencast(
         createPage(session),
         {
           budget: new SpoolBudget(
@@ -371,39 +406,216 @@ describe('a recorder across a promotion', () => {
             plannedPath: plannedPath(),
             remove,
             warn,
-            reserveOutput: async () => {
-              await fs.writeFile(output, 'reserved')
-              return output
+            reserveOutput,
+          },
+        },
+        { spawnProcess },
+      ),
+    ).rejects.toBe(failure)
+
+    expect(startedCdp).toBe(true)
+    expect(reserveOutput).not.toHaveBeenCalled()
+    expect(spawnProcess).not.toHaveBeenCalled()
+    expect(warn).not.toHaveBeenCalled()
+    expect(await exists(plannedPath())).toBe(false)
+    expect(await exists(spoolPath())).toBe(false)
+  })
+
+  it('defers promotion during first-frame wait and cleans only its spool when page closes during startup', async () => {
+    const session = createSession()
+    const pageEmitter = new EventEmitter()
+    const page = Object.assign(pageEmitter, {
+      createCDPSession: vi.fn(async () => session),
+      evaluate: vi.fn(async () => ({
+        devicePixelRatio: 1,
+        height: 720,
+        width: 1280,
+      })),
+      setViewport: vi.fn(async () => {}),
+      viewport: () => null,
+    }) as unknown as Page
+    Object.assign(session, {
+      async send(method: string) {
+        if (method === 'Page.startScreencast') {
+          // Do not emit first frame immediately; let free-space check resolve first,
+          // then close the page before startup commits.
+          setImmediate(() => {
+            session.emitFrame('start', 100)
+            pageEmitter.emit('close')
+          })
+        }
+        return {}
+      },
+    })
+    const reserveOutput = vi.fn(async (planned: string) => planned)
+    const spawnProcess = vi.fn((_command: string, args: string[]) => {
+      return createFakeFfmpegProcess(args).child
+    })
+    await fs.mkdir(path.dirname(spoolPath()), { recursive: true })
+
+    await expect(
+      recordScreencast(
+        page,
+        {
+          budget: new SpoolBudget(
+            { ...LIMITS, promoteBytes: 1, promoteFreeBytes: 100 },
+            { freeBytes: async () => 10 },
+          ),
+          ffmpegPath: 'ffmpeg',
+          format: 'webm',
+          fps: 10,
+          quality: 30,
+          scale: 1,
+          speed: 1,
+          spoolPath: spoolPath(),
+          promotion: {
+            ffmpegPath: 'ffmpeg',
+            plannedPath: plannedPath(),
+            remove: vi.fn(async () => {}),
+            warn: vi.fn(),
+            reserveOutput,
+          },
+        },
+        { spawnProcess },
+      ),
+    ).rejects.toThrow('Page closed during screencast startup')
+
+    expect(reserveOutput).not.toHaveBeenCalled()
+    expect(spawnProcess).not.toHaveBeenCalled()
+    expect(await exists(spoolPath())).toBe(false)
+  })
+
+  it('starts a pending startup promotion immediately once startup commits', async () => {
+    const rig = await createRig({
+      freeBytes: 10,
+      limits: { promoteBytes: 1, promoteFreeBytes: 100 },
+    })
+
+    await switched(rig.recorder)
+    await play(rig, FRAMES.slice(0, 5))
+    await stopAfter(rig)
+
+    expect(rig.processes).toHaveLength(1)
+    expect(rig.recorder.output).toEqual({
+      kind: 'encoded',
+      outputPath: plannedPath(),
+    })
+    expect(rig.recorder.incompleteReason).toBeUndefined()
+    expect(await exists(spoolPath())).toBe(false)
+    expect(await exists(plannedPath())).toBe(true)
+  })
+
+  it.each(['session', 'transport'] as const)(
+    'rejects startup without reservation or leaked spool when %s disconnects right after Page.startScreencast',
+    async (mode) => {
+      const session = createSession()
+      let detached = false
+      Object.defineProperty(session, 'detached', {
+        get: () => detached,
+      })
+      const browserEmitter = new PuppeteerEventEmitter()
+      const browser = Object.assign(browserEmitter, { connected: true })
+      const pageEmitter = new PuppeteerEventEmitter()
+      const page = Object.assign(pageEmitter, {
+        browser: () => browser,
+        createCDPSession: vi.fn(async () => session),
+        evaluate: vi.fn(async () => ({
+          devicePixelRatio: 1,
+          height: 720,
+          width: 1280,
+        })),
+        isClosed: () => false,
+        setViewport: vi.fn(async () => {}),
+        viewport: () => null,
+      }) as unknown as Page
+      Object.assign(session, {
+        async send(method: string) {
+          if (method === 'Page.startScreencast') {
+            detached = true
+            if (mode === 'transport') {
+              browser.connected = false
+            }
+          }
+          return {}
+        },
+      })
+      const reserveOutput = vi.fn(async (planned: string) => {
+        await fs.writeFile(planned, 'reserved')
+        return planned
+      })
+      const spawnProcess = vi.fn((_command: string, args: string[]) => {
+        return createFakeFfmpegProcess(args).child
+      })
+      await fs.mkdir(path.dirname(spoolPath()), { recursive: true })
+
+      await expect(
+        recordScreencast(
+          page,
+          {
+            budget: new SpoolBudget(
+              { ...LIMITS, promoteBytes: 1, promoteFreeBytes: 100 },
+              { freeBytes: async () => 10 },
+            ),
+            ffmpegPath: 'ffmpeg',
+            format: 'webm',
+            fps: 10,
+            quality: 30,
+            scale: 1,
+            speed: 1,
+            spoolPath: spoolPath(),
+            promotion: {
+              ffmpegPath: 'ffmpeg',
+              plannedPath: plannedPath(),
+              remove: vi.fn(async () => {}),
+              warn: vi.fn(),
+              reserveOutput,
             },
           },
-        },
-        {
-          spawnProcess: (_command, args) => createFakeFfmpegProcess(args).child,
-          terminateProcessTree: async (child) => {
-            if (closed) {
-              child.kill('SIGKILL')
-            }
-          },
-        },
+          { spawnProcess },
+        ),
+      ).rejects.toThrow(
+        mode === 'transport'
+          ? 'Browser disconnected during screencast startup'
+          : 'CDP session detached during screencast startup',
       )
-      if (closed) {
-        await expect(starting).rejects.toBe(failure)
-        expect(warn).not.toHaveBeenCalled()
-        expect(await exists(output)).toBe(false)
-      } else {
-        await expect(starting).rejects.toBeInstanceOf(
-          FfmpegCloseUnconfirmedError,
-        )
-        await expect(starting).rejects.toMatchObject({
-          cause: failure,
-          message: failure.message,
-        })
-        expect(warn).toHaveBeenCalledWith(expect.stringContaining(output))
-        expect(await fs.readFile(output, 'utf8')).toBe('reserved')
-      }
+
+      expect(reserveOutput).not.toHaveBeenCalled()
+      expect(spawnProcess).not.toHaveBeenCalled()
       expect(await exists(spoolPath())).toBe(false)
+      expect(pageEmitter.listenerCount('close')).toBe(0)
+      expect(browserEmitter.listenerCount('disconnected')).toBe(0)
     },
   )
+
+  it('skips sink.end() in stop() when aborted while waiting for a cancelled promotion', async () => {
+    const rig = await createRig({
+      limits: { promoteBytes: 300 },
+      stalled: true,
+    })
+    await play(rig, FRAMES.slice(0, 20))
+    await vi.waitFor(() => {
+      expect(rig.processes).toHaveLength(1)
+    })
+    const cancelGate = Promise.withResolvers<void>()
+    const cancelSpy = vi
+      .spyOn(SpoolPromotion.prototype, 'cancel')
+      .mockImplementation(() => cancelGate.promise)
+    const sinkEndSpy = vi.spyOn(
+      (rig.recorder as unknown as { sink: { end: () => Promise<void> } }).sink,
+      'end',
+    )
+    try {
+      const stopping = rig.recorder.stop({ tailFrame: false })
+      await settle(4)
+      const aborting = rig.recorder.abort()
+      cancelGate.resolve()
+      await Promise.all([stopping, aborting])
+      expect(sinkEndSpy).not.toHaveBeenCalled()
+    } finally {
+      cancelSpy.mockRestore()
+      sinkEndSpy.mockRestore()
+    }
+  })
 
   it('promotes mid-stream and gives its encoder the stream a live recording gives it', async () => {
     const rig = await createRig({ limits: { promoteBytes: 400 } })

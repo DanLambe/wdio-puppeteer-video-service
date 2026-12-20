@@ -446,7 +446,7 @@ describe('MediaPipeline', () => {
 
     harness.runtime.runHandler = async (args, operation) => {
       if (operation === 'segment merge') {
-        const concatListPath = args[6]
+        const concatListPath = args[args.indexOf('-i') + 1]
         const temporaryPath = args.at(-1)
         expect(concatListPath).toBeDefined()
         expect(temporaryPath).toBeDefined()

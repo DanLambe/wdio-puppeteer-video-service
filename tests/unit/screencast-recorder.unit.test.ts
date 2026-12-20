@@ -1676,7 +1676,7 @@ describe('screencast recorder startup', () => {
         }
       })
       const page = Object.assign(createPage(session), {
-        once: events.once.bind(events),
+        on: events.on.bind(events),
         off: events.off.bind(events),
       })
       const result = await recordScreencast(page, options, {
@@ -1811,7 +1811,7 @@ describe('screencast recorder startup', () => {
     const attachment = Promise.withResolvers<CDPSession>()
     const events = new EventEmitter()
     const page = Object.assign(createPage(session), {
-      once: events.once.bind(events),
+      on: events.on.bind(events),
       off: events.off.bind(events),
     })
     vi.mocked(page.createCDPSession).mockReturnValue(attachment.promise)
@@ -3246,5 +3246,70 @@ describe('screencast recorder sealed spools', () => {
     await later.recorder.stop()
 
     expect(reads[0]).toBe(readsAtFailure)
+  })
+})
+
+describe('ScreencastRecorder capture loss timestamping and detach observation', () => {
+  it('freezes the live timeline at loss time instead of padding until stop()', async () => {
+    const run = await startRecorder({ fps: 10 }, 100)
+    run.advance(950)
+    expect(run.recorder.markCaptureLost('Browser disconnected')).toBe(true)
+
+    // Seconds pass after loss before stop() runs; the last frame must end at
+    // ~0.95s (10 grid frames at 10 fps), never stretched to 3.5s (35 frames).
+    run.advance(2_550)
+    await run.recorder.stop()
+
+    expect(spanCounts(run.frames(10))).toEqual({ start: 10 })
+    expect(run.recorder.incompleteReason).toBe('Browser disconnected')
+    expect(run.session.sent).not.toContain('Page.stopScreencast')
+  })
+
+  it('freezes a spooled timeline at loss time without padding until stop()', async () => {
+    const run = await startSpoolRecorder({ fps: 10 })
+    run.advance(800)
+    expect(run.recorder.markCaptureLost()).toBe(true)
+
+    run.advance(3_000)
+    await run.recorder.stop()
+
+    expect(spanCounts(gridFrames(run.bytes(), 10))).toEqual({ start: 8 })
+    expect(run.recorder.incompleteReason).toBeUndefined()
+  })
+
+  it('observes unexpected CDP session detachment via connection and ignores expected stop/abort', async () => {
+    const connection = new EventEmitter()
+    const run = await startRecorder({ fps: 10 }, 100)
+    Object.assign(run.session, {
+      connection: () => connection,
+    })
+    const onDetach = vi.fn()
+    const stopWatching = run.recorder.observeSessionDetach(onDetach)
+
+    // Detach for another session is ignored.
+    connection.emit('sessiondetached', {})
+    expect(onDetach).not.toHaveBeenCalled()
+
+    // Unexpected detach of this session notifies once.
+    connection.emit('sessiondetached', run.session)
+    connection.emit('sessiondetached', run.session)
+    expect(onDetach).toHaveBeenCalledOnce()
+
+    stopWatching()
+    await run.recorder.stop()
+
+    // Expected detach during stop() does not notify.
+    const expectedConnection = new EventEmitter()
+    const expectedRun = await startRecorder({ fps: 10 }, 100)
+    Object.assign(expectedRun.session, {
+      connection: () => expectedConnection,
+      detach: vi.fn(async () => {
+        expectedConnection.emit('sessiondetached', expectedRun.session)
+      }),
+    })
+    const expectedDetach = vi.fn()
+    expectedRun.recorder.observeSessionDetach(expectedDetach)
+    await expectedRun.recorder.stop()
+    expect(expectedDetach).not.toHaveBeenCalled()
   })
 })

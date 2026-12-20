@@ -224,6 +224,7 @@ export const createCompletedManifestOptions = (input: {
   readonly processing: ResolvedProcessingOptions
   /** Why processing the kept segments failed; the listed files stay as they are. */
   readonly processingFailure?: string
+  readonly processingOperation?: CompleteManifestEntryOptions['processingOperation']
   readonly tabs?: CompleteManifestEntryOptions['tabs']
 }): CompleteManifestEntryOptions => {
   const tabs = input.tabs ? { tabs: input.tabs } : {}
@@ -234,6 +235,9 @@ export const createCompletedManifestOptions = (input: {
       paths: [...input.paths],
       reason: input.processingFailure,
       processingOutcome: 'failed',
+      ...(input.processingOperation
+        ? { processingOperation: input.processingOperation }
+        : {}),
       ...tabs,
     }
   }

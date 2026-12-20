@@ -172,6 +172,9 @@ describe('post-process helpers', () => {
     expect(
       buildConcatMergeArgs('merge_concat.txt', 'merged_output.webm'),
     ).toEqual([
+      '-v',
+      'error',
+      '-xerror',
       '-n',
       '-f',
       'concat',
@@ -201,7 +204,7 @@ describe('post-process helpers', () => {
       expect(transcode.at(2)).toBe(absolute('input.webm'))
       expect(transcode.at(-1)).toBe(absolute('output.mp4'))
       const merge = buildConcatMergeArgs(file('list.txt'), file('merged.webm'))
-      expect(merge.at(6)).toBe(absolute('list.txt'))
+      expect(merge.at(9)).toBe(absolute('list.txt'))
       expect(merge.at(-1)).toBe(absolute('merged.webm'))
       expect(buildMediaValidationArgs(file('candidate.mp4')).at(4)).toBe(
         absolute('candidate.mp4'),
@@ -286,32 +289,42 @@ describe('post-process helpers', () => {
       ),
     )
 
-    const runFfmpeg = vi.fn(async (args: string[], operation: string) => {
-      if (operation === 'segment merge validation') {
+    const runFfmpeg = vi.fn(
+      async (
+        args: string[],
+        operation: string,
+        options?: { errorOnly?: boolean },
+      ) => {
+        if (operation === 'segment merge validation') {
+          expect(options).toEqual({ errorOnly: true })
+          return true
+        }
+        expect(operation).toBe('segment merge')
+        expect(options).toEqual({ errorOnly: true })
+
+        const concatListPath = args[9]
+        expect(concatListPath).toBeDefined()
+        if (!concatListPath) {
+          return false
+        }
+
+        writtenConcatLists.push(concatListPath)
+        await expect(fs.readFile(concatListPath, 'utf8')).resolves.toContain(
+          "file '",
+        )
+        const temporaryPath = args.at(-1)
+        expect(temporaryPath).toBeDefined()
+        if (!temporaryPath) {
+          return false
+        }
+        await fs.writeFile(temporaryPath, 'merged-data', 'utf8')
+
+        expect(args).toEqual(
+          buildConcatMergeArgs(concatListPath, temporaryPath),
+        )
         return true
-      }
-      expect(operation).toBe('segment merge')
-
-      const concatListPath = args[6]
-      expect(concatListPath).toBeDefined()
-      if (!concatListPath) {
-        return false
-      }
-
-      writtenConcatLists.push(concatListPath)
-      await expect(fs.readFile(concatListPath, 'utf8')).resolves.toContain(
-        "file '",
-      )
-      const temporaryPath = args.at(-1)
-      expect(temporaryPath).toBeDefined()
-      if (!temporaryPath) {
-        return false
-      }
-      await fs.writeFile(temporaryPath, 'merged-data', 'utf8')
-
-      expect(args).toEqual(buildConcatMergeArgs(concatListPath, temporaryPath))
-      return true
-    })
+      },
+    )
 
     await expect(
       mergeSegmentPathsToOutput({
@@ -397,7 +410,7 @@ describe('post-process helpers', () => {
     )
 
     const runFfmpeg = vi.fn(async (args: string[]) => {
-      const concatListPath = args[6]
+      const concatListPath = args[args.indexOf('-i') + 1]
       expect(concatListPath).toBeDefined()
       if (concatListPath) {
         concatListPaths.add(concatListPath)

@@ -91,6 +91,13 @@ const createHeldSegment = (
     ...(tab ? { tab } : {}),
   })
 
+/** An owned segment that finalized into a retained media file on disk. */
+export interface RetainedSegment {
+  readonly part: number
+  readonly path: string
+  readonly tab?: SegmentTab
+}
+
 export interface AttachCaptureOptions {
   readonly recorder: ScreencastRecorder
   readonly segment: ActiveSegment
@@ -106,6 +113,9 @@ export class CaptureSession {
   private segmentNumber = 0
   private recordingSlug = ''
   private readonly retainedPaths = new Set<string>()
+  private readonly ownedSegments = new Map<number, RetainedSegment>()
+  private readonly missingParts = new Set<number>()
+  private readonly startedSegments = new Set<number>()
   private readonly stoppedSegments: HeldSegment[] = []
   private activeWindowHandle: string | undefined
   private readonly tabOrdinals = new Map<string, number>()
@@ -140,6 +150,22 @@ export class CaptureSession {
     return Object.freeze([...this.retainedPaths])
   }
 
+  /** Owned segments finalized into retained media files, in part order. */
+  get retainedSegments(): readonly RetainedSegment[] {
+    return Object.freeze(
+      [...this.ownedSegments.values()].sort(
+        (left, right) => left.part - right.part,
+      ),
+    )
+  }
+
+  /** Expected segment part numbers whose finalization failed or was empty. */
+  get missingSegmentParts(): readonly number[] {
+    return Object.freeze(
+      [...this.missingParts].sort((left, right) => left - right),
+    )
+  }
+
   /** Stopped segments not yet finalized or discarded, in part order. */
   get heldSegments(): readonly HeldSegment[] {
     return Object.freeze([...this.stoppedSegments])
@@ -167,7 +193,7 @@ export class CaptureSession {
 
   /** Whether a capture was attached to the current segment number. */
   get currentSegmentStarted(): boolean {
-    return this.tabsBySegment.has(this.segmentNumber)
+    return this.startedSegments.has(this.segmentNumber)
   }
 
   /** Tabs of the current recording, keyed by segment number. */
@@ -214,6 +240,9 @@ export class CaptureSession {
     this.segmentNumber = 1
     this.activeWindowHandle = undefined
     this.retainedPaths.clear()
+    this.ownedSegments.clear()
+    this.missingParts.clear()
+    this.startedSegments.clear()
     this.stoppedSegments.length = 0
     this.clearTabs()
   }
@@ -228,6 +257,7 @@ export class CaptureSession {
     this.captureRecorder = options.recorder
     this.captureSegment = options.segment
     this.activeWindowHandle = options.windowHandle
+    this.startedSegments.add(this.segmentNumber)
     if (options.windowHandle) {
       this.recordSegmentTab(options.windowHandle, options.reason)
     }
@@ -260,12 +290,52 @@ export class CaptureSession {
     this.retainedPaths.add(filePath)
   }
 
+  /** Records a finalized owned segment with its actual published file path. */
+  retainSegment(
+    held: Pick<HeldSegment, 'part' | 'tab'>,
+    filePath: string,
+  ): void {
+    const previous = this.ownedSegments.get(held.part)
+    this.retainedPaths.add(filePath)
+    this.missingParts.delete(held.part)
+    const retained: RetainedSegment = Object.freeze({
+      part: held.part,
+      path: filePath,
+      ...(held.tab ? { tab: held.tab } : {}),
+    })
+    this.ownedSegments.set(held.part, retained)
+    if (previous && previous.path !== filePath) {
+      let stillReferenced = false
+      for (const entry of this.ownedSegments.values()) {
+        if (entry.path === previous.path) {
+          stillReferenced = true
+          break
+        }
+      }
+      if (!stillReferenced) {
+        this.retainedPaths.delete(previous.path)
+      }
+    }
+  }
+
+  /** Marks an expected segment part as missing or empty during finalization. */
+  markSegmentMissing(part: number): void {
+    this.missingParts.add(part)
+  }
+
   deleteRecordedPath(filePath: string): void {
     this.retainedPaths.delete(filePath)
+    for (const [part, entry] of this.ownedSegments) {
+      if (entry.path === filePath) {
+        this.ownedSegments.delete(part)
+      }
+    }
   }
 
   clearRecordedPaths(): void {
     this.retainedPaths.clear()
+    this.ownedSegments.clear()
+    this.missingParts.clear()
   }
 
   /** Holds a segment stopped as the current part, with that part's tab. */
@@ -331,6 +401,9 @@ export class CaptureSession {
     this.recordingSlug = ''
     this.activeWindowHandle = undefined
     this.retainedPaths.clear()
+    this.ownedSegments.clear()
+    this.missingParts.clear()
+    this.startedSegments.clear()
     this.stoppedSegments.length = 0
     this.clearTabs()
     return detached

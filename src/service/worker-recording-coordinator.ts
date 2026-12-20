@@ -58,7 +58,11 @@ export interface RecordingMediaFinalization {
    * Why processing the kept segments failed. The paths are then the files on
    * disk, processed or not, and the entry is recorded as failed.
    */
-  readonly processingFailure?: { readonly error: unknown }
+  readonly processingFailure?: {
+    readonly error: unknown
+    readonly operation?: 'merge' | 'transcode'
+    readonly warnOnly?: boolean
+  }
   /** Tabs of the retained segments, keyed by part number. */
   readonly tabs?: ReadonlyMap<number, SegmentTab>
 }
@@ -125,7 +129,7 @@ type RecordingFinalizationMode =
 interface FinalizationFailures {
   allureError?: Error | undefined
   captureFailure?: string | undefined
-  processingFailure?: { readonly error: unknown } | undefined
+  processingFailure?: RecordingMediaFinalization['processingFailure']
 }
 
 export class WorkerRecordingCoordinator
@@ -468,6 +472,12 @@ export class WorkerRecordingCoordinator
                 processingFailure: describeError(
                   finalized.processingFailure.error,
                 ),
+                ...(finalized.processingFailure.operation
+                  ? {
+                      processingOperation:
+                        finalized.processingFailure.operation,
+                    }
+                  : {}),
               }
             : {}),
           ...(finalized.tabs ? { tabs: finalized.tabs } : {}),
@@ -505,7 +515,7 @@ export class WorkerRecordingCoordinator
   }
 
   private throwFinalizationFailure(failures: FinalizationFailures): void {
-    if (failures.processingFailure) {
+    if (failures.processingFailure && !failures.processingFailure.warnOnly) {
       // Thrown by processing itself, as before the entry was reported.
       throw failures.processingFailure.error
     }

@@ -36,10 +36,15 @@ describe('capture session tab provenance', () => {
       [2, { contextId: 'tab-b', ordinal: 2, reason: 'command' }],
       [3, { contextId: 'tab-a', ordinal: 1, reason: 'command' }],
     ])
+    // Segment 4 attached without a window handle: started state is independent
+    // of optional tab metadata so a marker fallback never reuses a part number.
+    expect(session.currentSegmentStarted).toBe(true)
+    session.advanceSegment()
     expect(session.currentSegmentStarted).toBe(false)
 
     session.resetRecording()
     expect(session.segmentTabs.size).toBe(0)
+    expect(session.currentSegmentStarted).toBe(false)
   })
 })
 
@@ -206,5 +211,82 @@ describe('capture session held segments', () => {
     })
     session.resetRecording()
     expect(session.filePaths).toEqual([])
+  })
+
+  it('tracks ordered retained segments and missing parts independently of filenames', () => {
+    const session = new CaptureSession()
+    session.beginRecording('collision')
+
+    session.retainSegment(
+      {
+        part: 3,
+        tab: { contextId: 'tab-a', ordinal: 1, reason: 'command' },
+      },
+      'videos/collision_part3.webm',
+    )
+    session.retainSegment(
+      {
+        part: 2,
+        tab: { contextId: 'tab-b', ordinal: 2, reason: 'command' },
+      },
+      'videos/collision_run2_part2.webm',
+    )
+    session.retainSegment(
+      {
+        part: 1,
+        tab: { contextId: 'tab-a', ordinal: 1, reason: 'start' },
+      },
+      'videos/collision_part1.webm',
+    )
+    session.markSegmentMissing(4)
+
+    expect(session.retainedSegments).toEqual([
+      {
+        part: 1,
+        path: 'videos/collision_part1.webm',
+        tab: { contextId: 'tab-a', ordinal: 1, reason: 'start' },
+      },
+      {
+        part: 2,
+        path: 'videos/collision_run2_part2.webm',
+        tab: { contextId: 'tab-b', ordinal: 2, reason: 'command' },
+      },
+      {
+        part: 3,
+        path: 'videos/collision_part3.webm',
+        tab: { contextId: 'tab-a', ordinal: 1, reason: 'command' },
+      },
+    ])
+    expect(session.missingSegmentParts).toEqual([4])
+
+    session.deleteRecordedPath('videos/collision_run2_part2.webm')
+    expect(session.retainedSegments.map((entry) => entry.part)).toEqual([1, 3])
+
+    session.resetRecording()
+    expect(session.retainedSegments).toEqual([])
+    expect(session.missingSegmentParts).toEqual([])
+  })
+
+  it('removes a superseded path from recordedPaths when re-retaining the same part', () => {
+    const session = new CaptureSession()
+    session.beginRecording('replace')
+
+    session.retainSegment({ part: 1 }, 'videos/replace_part1.webm')
+    session.retainSegment({ part: 1 }, 'videos/replace_run2_part1.webm')
+
+    expect(session.recordedPaths).toEqual(['videos/replace_run2_part1.webm'])
+    expect(session.retainedSegments).toEqual([
+      { part: 1, path: 'videos/replace_run2_part1.webm' },
+    ])
+
+    // If another part shares the superseded path, keep it in recordedPaths.
+    session.retainSegment({ part: 2 }, 'videos/shared.webm')
+    session.retainSegment({ part: 3 }, 'videos/shared.webm')
+    session.retainSegment({ part: 2 }, 'videos/replace_part2.webm')
+    expect(session.recordedPaths).toEqual([
+      'videos/replace_run2_part1.webm',
+      'videos/shared.webm',
+      'videos/replace_part2.webm',
+    ])
   })
 })

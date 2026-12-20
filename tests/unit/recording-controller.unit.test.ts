@@ -135,7 +135,11 @@ const createHarness = (
     'merge' | 'reportFailure' | 'transcode'
   > = {
     merge: vi.fn(async () => undefined),
-    reportFailure: vi.fn(),
+    reportFailure: vi.fn((message: string) => {
+      if (resolved.options.failurePolicy === 'error') {
+        throw new Error(message)
+      }
+    }),
     transcode,
   }
   const media = new RecordingMediaCoordinator({
@@ -581,7 +585,7 @@ describe('RecordingController', () => {
       .mockResolvedValue(undefined)
     const mergeCurrentSegments = vi
       .spyOn(harness.media, 'mergeCurrentSegments')
-      .mockResolvedValue(undefined)
+      .mockResolvedValue({ kind: 'completed' })
     const queueDeferredMerge = vi
       .spyOn(harness.media, 'queueDeferredMerge')
       .mockImplementation(() => {
@@ -591,6 +595,7 @@ describe('RecordingController', () => {
           outputPath: 'output.mp4',
           deleteOriginal: true,
         })
+        return { kind: 'queued' }
       })
 
     const result = await harness.controller.finalizeMedia(true, keepArtifacts)
@@ -1220,4 +1225,305 @@ describe('RecordingController', () => {
     expect(harness.session.recordedPaths).toEqual([])
     expect(harness.releaseSlot).toHaveBeenCalledOnce()
   })
+
+  it('ignores stale queued BiDi and Classic window commands across reset and next recording start', async () => {
+    await withTempDir(async (tempDir) => {
+      const harness = createHarness({
+        outputDir: tempDir,
+        recording: { windowChanges: 'segment' },
+      })
+      const startedTabs: string[] = []
+      harness.session.setBrowser({
+        getWindowHandle: vi.fn(async () => 'tab-new'),
+        getWindowHandles: vi.fn(async () => ['tab-new']),
+      } as never)
+      harness.startCapture.mockImplementation(async (start) => {
+        startedTabs.push(start.target?.contextId ?? 'current')
+        const output = await start.createOutput()
+        await fs.writeFile(output.recordingPath, 'media', 'utf8')
+        harness.session.attachCapture({
+          recorder: {} as ScreencastRecorder,
+          segment: createActiveSegment(output.recordingPath),
+          windowHandle: start.target?.contextId ?? 'tab-new',
+        })
+        return { started: true }
+      })
+
+      // Case 1: Stale followContext queued behind reset() is ignored when no recording is active.
+      harness.session.beginRecording('previous')
+      const resetting = harness.controller.runSerialized(() =>
+        harness.controller.reset(),
+      )
+      const staleAfterReset = harness.controller.followContext(
+        'former-tab',
+        'command',
+      )
+      await Promise.all([resetting, staleAfterReset])
+      expect(startedTabs).toEqual([])
+      expect(harness.session.currentTestSlug).toBe('')
+
+      // Case 2: Stale BiDi + Classic tasks queued before reset + next startForMetadata
+      // must not mutate the new recording generation.
+      const nextStartGate = Promise.withResolvers<void>()
+      const holding = harness.controller.runSerialized(async () => {
+        await nextStartGate.promise
+      })
+      await harness.controller.startForMetadata(METADATA, 0)
+      const staleFollow = harness.controller.followContext('old-tab', 'command')
+      const staleClose = harness.controller.stopClosingContext('old-tab')
+      const staleClassic = harness.controller.beforeWindowCommand('closeWindow')
+      // Advance recording generation via reset + new start before queued tasks execute.
+      await harness.controller.reset()
+      await harness.controller.startForMetadata(
+        {
+          ...METADATA,
+          hashInput: 'new-recording',
+          testNameToken: 'Second test',
+        },
+        0,
+      )
+      nextStartGate.resolve()
+      await Promise.all([holding, staleFollow, staleClose, staleClassic])
+
+      expect(startedTabs).toEqual(['current', 'current'])
+      const finalized = await harness.controller.finalizeMedia(true, true)
+      expect(finalized.captureFailure).toBeUndefined()
+    })
+  })
+
+  it('clears captureFailure on true new start while preserving it across spec-scope continuation', async () => {
+    const harness = createHarness()
+    harness.session.setBrowser({} as Browser)
+    harness.startCapture.mockResolvedValue({ started: true })
+
+    await harness.controller.startForMetadata(METADATA, 0)
+    // Inject a capture failure on the active recording (for example from a prior incomplete stop).
+    ;(
+      harness.controller as unknown as {
+        reportCaptureFailure(message: string): void
+      }
+    ).reportCaptureFailure('prior incomplete capture')
+
+    // Spec-scope continuation (`currentTestSlug` already active) preserves captureFailure.
+    await expect(
+      harness.controller.startForMetadata(
+        { ...METADATA, testNameToken: 'second test in same spec' },
+        0,
+      ),
+    ).resolves.toBe(true)
+    const specResult = await harness.controller.finalizeMedia(true, true)
+    expect(specResult.captureFailure).toBe('prior incomplete capture')
+
+    // Even if a prior failure somehow survived reset, a true new start clears it.
+    await harness.controller.reset()
+    ;(
+      harness.controller as unknown as {
+        captureFailure: string | undefined
+      }
+    ).captureFailure = 'stale failure'
+    await harness.controller.startForMetadata(
+      { ...METADATA, hashInput: 'fresh', testNameToken: 'fresh test' },
+      0,
+    )
+    const freshResult = await harness.controller.finalizeMedia(true, true)
+    expect(freshResult.captureFailure).toBeUndefined()
+  })
+
+  it('preserves tab provenance and merges collision-renamed segments, while skipping merge if a held part is missing', async () => {
+    await withTempDir(async (tempDir) => {
+      const part1 = path.join(tempDir, 'collide_part1.webm')
+      const part2Collision = path.join(tempDir, 'collide_run2_part2.webm')
+      const part3 = path.join(tempDir, 'collide_part3.webm')
+      await Promise.all([
+        fs.writeFile(part1, 'part1', 'utf8'),
+        fs.writeFile(part2Collision, 'part2', 'utf8'),
+        fs.writeFile(part3, 'part3', 'utf8'),
+      ])
+      const harness = createHarness({
+        outputDir: tempDir,
+        processing: { merge: { deleteSegments: true, enabled: true } },
+      })
+      const mergeSpy = vi
+        .spyOn(harness.media, 'mergeCurrentSegments')
+        .mockResolvedValue({ kind: 'completed' })
+      harness.session.beginRecording('collide')
+      const attachAndHold = (
+        segmentPath: string,
+        windowHandle: string,
+        reason?: 'start' | 'command',
+      ) => {
+        const seg = createActiveSegment(segmentPath)
+        harness.session.attachCapture({
+          recorder: {} as ScreencastRecorder,
+          segment: seg,
+          windowHandle,
+          ...(reason ? { reason } : {}),
+        })
+        harness.session.detachCapture()
+        harness.session.holdSegment(seg, { capturedSeconds: 1, clean: true })
+      }
+      attachAndHold(part1, 'tab-a', 'start')
+      harness.session.advanceSegment()
+      attachAndHold(part2Collision, 'tab-b', 'command')
+      harness.session.advanceSegment()
+      attachAndHold(part3, 'tab-a', 'command')
+
+      const finalized = await harness.controller.finalizeMedia(true, true)
+
+      expect(mergeSpy).toHaveBeenCalledOnce()
+      expect(
+        [...(finalized.tabs ?? [])].map(
+          ([part, tab]) => `${part.toString()}:${tab.ordinal.toString()}`,
+        ),
+      ).toEqual(['1:1', '2:2', '3:1'])
+
+      // Missing held part marks incomplete and skips merge, keeping surviving files.
+      await harness.controller.reset()
+      mergeSpy.mockClear()
+      const missingPart2 = path.join(tempDir, 'missing_run2_part2.webm')
+      harness.session.beginRecording('missing')
+      attachAndHold(part1, 'tab-a', 'start')
+      harness.session.advanceSegment()
+      attachAndHold(missingPart2, 'tab-b', 'command')
+      harness.session.advanceSegment()
+      attachAndHold(part3, 'tab-a', 'command')
+
+      const incomplete = await harness.controller.finalizeMedia(true, true)
+
+      expect(mergeSpy).not.toHaveBeenCalled()
+      expect(incomplete.captureFailure).toContain('part(s) 2')
+      expect(incomplete.paths).toEqual([part1, part3])
+      await expect(fs.readFile(part1, 'utf8')).resolves.toBe('part1')
+      await expect(fs.readFile(part3, 'utf8')).resolves.toBe('part3')
+    })
+  })
+
+  it('reports capture-incomplete for missing held parts on reload finalization and single empty captures, while exempting discards', async () => {
+    await withTempDir(async (tempDir) => {
+      const part1 = path.join(tempDir, 'reload_part1.webm')
+      const missingPart2 = path.join(tempDir, 'reload_part2.webm')
+      const part3 = path.join(tempDir, 'reload_part3.webm')
+      await Promise.all([
+        fs.writeFile(part1, 'part1', 'utf8'),
+        fs.writeFile(part3, 'part3', 'utf8'),
+      ])
+      const harness = createHarness({
+        outputDir: tempDir,
+        processing: { merge: { enabled: true } },
+      })
+      const mergeSpy = vi.spyOn(harness.media, 'mergeCurrentSegments')
+      const attachAndHold = (
+        segmentPath: string,
+        windowHandle: string,
+        reason?: 'start' | 'command',
+      ) => {
+        const seg = createActiveSegment(segmentPath)
+        harness.session.attachCapture({
+          recorder: {} as ScreencastRecorder,
+          segment: seg,
+          windowHandle,
+          ...(reason ? { reason } : {}),
+        })
+        harness.session.detachCapture()
+        harness.session.holdSegment(seg, { capturedSeconds: 1, clean: true })
+      }
+      harness.session.beginRecording('reload')
+      attachAndHold(part1, 'tab-a', 'start')
+      harness.session.advanceSegment()
+      attachAndHold(missingPart2, 'tab-b', 'command')
+      harness.session.advanceSegment()
+      attachAndHold(part3, 'tab-a', 'command')
+
+      const interrupted = await harness.controller.finalizeWithoutOutcome()
+      expect(mergeSpy).not.toHaveBeenCalled()
+      expect(interrupted.captureFailure).toContain('part(s) 2')
+      expect(interrupted.paths).toEqual([part1, part3])
+      expect(
+        [...(interrupted.tabs ?? [])].map(
+          ([part, tab]) => `${part.toString()}:${tab.ordinal.toString()}`,
+        ),
+      ).toEqual(['1:1', '3:1'])
+
+      // Single empty retained capture reports capture-incomplete.
+      await harness.controller.reset()
+      const emptyPart = path.join(tempDir, 'empty_part1.webm')
+      await fs.writeFile(emptyPart, '')
+      harness.session.beginRecording('empty')
+      attachAndHold(emptyPart, 'tab-a', 'start')
+      const emptyResult = await harness.controller.finalizeMedia(true, true)
+      expect(emptyResult.captureFailure).toContain('part(s) 1')
+      expect(emptyResult.paths).toEqual([])
+
+      // Discarded recording stays exempt from missing-parts capture failure.
+      await harness.controller.reset()
+      harness.session.beginRecording('discarded')
+      attachAndHold(missingPart2, 'tab-a', 'start')
+      const discarded = await harness.controller.finalizeMedia(true, false)
+      expect(discarded.captureFailure).toBeUndefined()
+    })
+  })
+
+  it.each(['warn', 'error'] as const)(
+    'propagates a late missing merge input or rejected concat as a failed merge outcome with failurePolicy=%s',
+    async (failurePolicy) => {
+      await withTempDir(async (tempDir) => {
+        const part1 = path.join(tempDir, 'late_part1.webm')
+        const part2 = path.join(tempDir, 'late_part2.webm')
+        await Promise.all([
+          fs.writeFile(part1, 'part1', 'utf8'),
+          fs.writeFile(part2, 'part2', 'utf8'),
+        ])
+        const harness = createHarness({
+          failurePolicy,
+          outputDir: tempDir,
+          processing: { merge: { deleteSegments: true, enabled: true } },
+        })
+        const realStat = nodeFileSystem.stat.bind(nodeFileSystem)
+        let part2Reads = 0
+        vi.spyOn(nodeFileSystem, 'stat').mockImplementation(
+          async (filePath) => {
+            if (filePath === part2) {
+              part2Reads += 1
+              if (part2Reads === 2) {
+                await fs.unlink(part2)
+              }
+            }
+            return realStat(filePath)
+          },
+        )
+        harness.session.beginRecording('late')
+        const attachAndHold = (
+          segmentPath: string,
+          windowHandle: string,
+          reason?: 'start' | 'command',
+        ) => {
+          const seg = createActiveSegment(segmentPath)
+          harness.session.attachCapture({
+            recorder: {} as ScreencastRecorder,
+            segment: seg,
+            windowHandle,
+            ...(reason ? { reason } : {}),
+          })
+          harness.session.detachCapture()
+          harness.session.holdSegment(seg, { capturedSeconds: 1, clean: true })
+        }
+        attachAndHold(part1, 'tab-a', 'start')
+        harness.session.advanceSegment()
+        attachAndHold(part2, 'tab-b', 'command')
+
+        const finalized = await harness.controller.finalizeMedia(true, true)
+        expect(finalized.captureFailure).toBeUndefined()
+        expect(finalized.processingFailure).toMatchObject({
+          operation: 'merge',
+          ...(failurePolicy === 'warn' ? { warnOnly: true } : {}),
+        })
+        if (failurePolicy === 'error') {
+          expect(finalized.processingFailure?.warnOnly).toBeUndefined()
+        }
+        expect(finalized.paths).toEqual([part1])
+        expect([...(finalized.tabs?.keys() ?? [])]).toEqual([1])
+        await expect(fs.readFile(part1, 'utf8')).resolves.toBe('part1')
+      })
+    },
+  )
 })

@@ -79,6 +79,11 @@ export class ContextFollower {
   private readonly target: ContextFollowerTarget
   private readonly topLevelByContext = new Map<string, string>()
   /**
+   * Advanced whenever closed tabs or resets invalidate cached browsing-context
+   * trees. A tree read that started before such a change is discarded.
+   */
+  private treeGeneration = 0
+  /**
    * Advanced by every change to the current window the follower is told
    * about. A read of the current window that started before such a change
    * answered for an older state, so its answer is not used.
@@ -93,9 +98,31 @@ export class ContextFollower {
 
   reset(): void {
     this.setCurrentWindow(undefined)
+    this.treeGeneration += 1
     this.pendingSwitch = undefined
     this.levels.clear()
     this.topLevelByContext.clear()
+  }
+
+  /** Evicts a closed tab and its frames from cached tab state. */
+  forgetClosedContext(contextId: string): void {
+    for (const [context, topLevel] of this.topLevelByContext) {
+      if (topLevel === contextId) {
+        this.topLevelByContext.delete(context)
+        this.levels.delete(context)
+      }
+    }
+    this.topLevelByContext.delete(contextId)
+    this.levels.delete(contextId)
+    // Always advance windowGeneration even when the cache is empty so an
+    // in-flight getWindowHandle() started before eviction cannot restore it.
+    this.setCurrentWindow(
+      this.currentWindow === contextId ? undefined : this.currentWindow,
+    )
+    this.treeGeneration += 1
+    if (this.pendingSwitch?.contextId === contextId) {
+      this.pendingSwitch = undefined
+    }
   }
 
   async beforeCommand(
@@ -253,6 +280,7 @@ export class ContextFollower {
       // its answer is dropped. A different known current window stays.
       const closedCurrent = signal.contextId === this.currentWindow
       this.setCurrentWindow(closedCurrent ? undefined : this.currentWindow)
+      this.treeGeneration += 1
       this.forgetTopLevel(signal.contextId)
     }
     await this.target.resumeAfterClose()
@@ -263,6 +291,7 @@ export class ContextFollower {
     // WDIO switches to another, which the next switchToWindow reports.
     if (error === undefined) {
       this.setCurrentWindow(undefined)
+      this.treeGeneration += 1
       // The closed window is not named, so the next lookup reads the tree.
       this.topLevelByContext.clear()
     }
@@ -410,8 +439,15 @@ export class ContextFollower {
     if (known) {
       return known === contextId
     }
-    if (!(await this.readTree())) {
-      return true
+    const generation = this.treeGeneration
+    const status = await this.readTree()
+    if (status === 'failed') {
+      // Only trust an unverified switch if no close or reset invalidated
+      // the lookup. This covers a rejection on either the first read or its retry.
+      return generation === this.treeGeneration
+    }
+    if (status === 'stale') {
+      return false
     }
     return this.topLevelByContext.get(contextId) === contextId
   }
@@ -423,33 +459,44 @@ export class ContextFollower {
     if (known) {
       return known
     }
-    if (!(await this.readTree())) {
+    if ((await this.readTree()) !== 'updated') {
       return undefined
     }
     return this.topLevelByContext.get(contextId)
   }
 
-  private async readTree(): Promise<boolean> {
+  private async readTree(): Promise<'updated' | 'stale' | 'failed'> {
     const browser = this.getBrowser()
     if (!browser) {
-      return false
+      return 'failed'
     }
-    try {
-      const { contexts } = await runInternal(() =>
-        browser.browsingContextGetTree({}),
-      )
-      this.topLevelByContext.clear()
-      for (const root of contexts) {
-        this.indexTree(root, root.context)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const generation = this.treeGeneration
+      try {
+        const { contexts } = await runInternal(() =>
+          browser.browsingContextGetTree({}),
+        )
+        if (generation !== this.treeGeneration) {
+          this.log(
+            'trace',
+            '[WdioPuppeteerVideoService] Ignored browsing context tree: tab state changed while it was read.',
+          )
+          continue
+        }
+        this.topLevelByContext.clear()
+        for (const root of contexts) {
+          this.indexTree(root, root.context)
+        }
+        return 'updated'
+      } catch (error) {
+        this.log(
+          'debug',
+          `[WdioPuppeteerVideoService] Could not read the browsing context tree: ${describeError(error)}`,
+        )
+        return 'failed'
       }
-      return true
-    } catch (error) {
-      this.log(
-        'debug',
-        `[WdioPuppeteerVideoService] Could not read the browsing context tree: ${describeError(error)}`,
-      )
-      return false
     }
+    return 'stale'
   }
 
   private indexTree(node: ContextTreeNode, topLevel: string): void {
