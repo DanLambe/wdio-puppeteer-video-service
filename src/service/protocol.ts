@@ -13,23 +13,43 @@ export interface ProtocolBrowser {
   }
 }
 
-export const isChromiumSession = (
-  capabilities: WebdriverIO.Capabilities | undefined,
-): boolean => {
-  const browserName = capabilities?.browserName?.toLowerCase()
+/** Read flat WDIO caps or the guaranteed part of a W3C request. Only the
+ * remote end can choose a firstMatch candidate. Flat session fields win. */
+export const readCapabilities = (
+  value: unknown,
+): Readonly<Record<string, unknown>> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {}
+  }
+  const record = value as Record<string, unknown>
+  const { alwaysMatch } = record
+  if (
+    !alwaysMatch ||
+    typeof alwaysMatch !== 'object' ||
+    Array.isArray(alwaysMatch)
+  ) {
+    return record
+  }
+  const defined = Object.entries(record).filter(
+    ([, field]) => field !== undefined,
+  )
+  return { ...alwaysMatch, ...Object.fromEntries(defined) }
+}
+
+export const isChromiumSession = (capabilities: unknown): boolean => {
+  const caps = readCapabilities(capabilities)
+  const browserName =
+    typeof caps.browserName === 'string'
+      ? caps.browserName.toLowerCase()
+      : undefined
   return (
     browserName === 'chrome' ||
     browserName === 'microsoftedge' ||
     browserName === 'edge' ||
-    (!!capabilities && 'goog:chromeOptions' in capabilities) ||
-    (!!capabilities && 'ms:edgeOptions' in capabilities)
+    readChromiumOptions(caps) !== undefined
   )
 }
 
-/**
- * WDIO reports the session type as `browser.isBidi`. A string `webSocketUrl`
- * capability stands in only when that flag is unavailable.
- */
 // Multiremote capabilities name each browser and nest its capabilities.
 const isMultiRemoteCapabilities = (capabilities: unknown): boolean => {
   if (!capabilities || typeof capabilities !== 'object') {
@@ -59,16 +79,16 @@ export const describeUnsupportedWorker = (
   if (isMultiRemoteCapabilities(capabilities)) {
     return MULTIREMOTE_UNSUPPORTED_REASON
   }
-  if (
-    !capabilities ||
-    typeof capabilities !== 'object' ||
-    !isChromiumSession(capabilities as WebdriverIO.Capabilities)
-  ) {
+  if (!isChromiumSession(capabilities)) {
     return 'video recording is only supported on Chromium-based browsers'
   }
   return undefined
 }
 
+/**
+ * WDIO reports the session type as `browser.isBidi`. A string `webSocketUrl`
+ * capability stands in only when that flag is unavailable.
+ */
 export const classifySessionProtocol = (
   capabilities: WebdriverIO.Capabilities,
   hasCdpConnection: boolean,
@@ -77,7 +97,8 @@ export const classifySessionProtocol = (
   if (!hasCdpConnection || !isChromiumSession(capabilities)) {
     return 'unsupported'
   }
-  const bidi = isBidi ?? typeof capabilities.webSocketUrl === 'string'
+  const bidi =
+    isBidi ?? typeof readCapabilities(capabilities).webSocketUrl === 'string'
   return bidi ? 'bidi+cdp' : 'classic+cdp'
 }
 
@@ -145,26 +166,25 @@ export const describePuppeteerConnectionFailure = (
 const usesRemoteDebuggingPipe = (
   capabilities: WebdriverIO.Capabilities | undefined,
 ): boolean => {
-  const options = readChromiumOptions(capabilities)
-  return options.args?.includes('--remote-debugging-pipe') ?? false
+  const options = readChromiumOptions(readCapabilities(capabilities))
+  const args = options && Reflect.get(options, 'args')
+  return (
+    Array.isArray(args) &&
+    args.every((entry) => typeof entry === 'string') &&
+    args.includes('--remote-debugging-pipe')
+  )
 }
 
 const readChromiumOptions = (
-  capabilities: WebdriverIO.Capabilities | undefined,
-): { args?: string[] } => {
-  if (!capabilities) {
-    return {}
+  capabilities: Readonly<Record<string, unknown>>,
+): object | undefined => {
+  for (const name of ['goog:chromeOptions', 'ms:edgeOptions']) {
+    const value = capabilities[name]
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return value
+    }
   }
-  const value =
-    capabilities['goog:chromeOptions'] ?? capabilities['ms:edgeOptions']
-  if (!value || typeof value !== 'object') {
-    return {}
-  }
-  const args = Reflect.get(value, 'args')
-  if (!Array.isArray(args) || args.some((entry) => typeof entry !== 'string')) {
-    return {}
-  }
-  return { args }
+  return undefined
 }
 
 const isLocalHostname = (hostname: string): boolean => {

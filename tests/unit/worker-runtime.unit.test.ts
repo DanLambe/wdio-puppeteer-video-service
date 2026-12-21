@@ -2,6 +2,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nodeFileSystem } from '../../src/service/boundaries.js'
 import { CaptureSession } from '../../src/service/capture-session.js'
+import { ContextFollower } from '../../src/service/context-follower.js'
 import { FfmpegRuntime } from '../../src/service/ffmpeg-runtime.js'
 import { assignLauncherWorkerContext } from '../../src/service/launcher-context.js'
 import {
@@ -78,18 +79,20 @@ const createHarness = () => {
     }),
   }
   const writeLog = vi.fn()
+  const mkdir = vi.fn(async () => {})
   const worker = new WdioPuppeteerVideoWorkerRuntime(
     { failurePolicy: 'error', logLevel: 'trace' },
     undefined,
     undefined,
     {
       createRecordingCoordinator: () => coordinator,
-      fileSystem: { ...nodeFileSystem, mkdir: vi.fn(async () => {}) },
+      fileSystem: { ...nodeFileSystem, mkdir },
       writeLog,
     },
   )
   return {
     worker,
+    mkdir,
     coordinator,
     events,
     terminate,
@@ -135,6 +138,92 @@ afterEach(() => {
 })
 
 describe('worker runtime hook sequencing', () => {
+  it.each(['missing', 'unsupported', 'multiremote', 'disabled'])(
+    'leaves no refresh hook after a reload with a %s browser or worker',
+    async (mode) => {
+      const { worker, mkdir } = createHarness()
+      vi.spyOn(PuppeteerCaptureEngine.prototype, 'warmUp').mockResolvedValue()
+      const existing = vi.fn()
+      const hooks = [existing]
+      const browser = {
+        sessionId: 'first',
+        capabilities: { browserName: 'chrome' },
+        isBidi: true,
+        isMultiRemote: false,
+        options: { beforeCommand: hooks },
+      }
+      if (mode === 'disabled') {
+        mkdir.mockRejectedValueOnce(new Error('unavailable output directory'))
+      }
+      await worker.before(browser.capabilities, [], browser as never)
+      expect(hooks).toHaveLength(mode === 'disabled' ? 1 : 2)
+      if (mode === 'missing') {
+        vi.spyOn(CaptureSession.prototype, 'browser', 'get').mockReturnValue(
+          undefined,
+        )
+      } else if (mode === 'unsupported') {
+        browser.capabilities.browserName = 'firefox'
+      } else if (mode === 'multiremote') {
+        browser.isMultiRemote = true
+      }
+      await worker.onReload('first', 'second')
+      expect(hooks).toEqual([existing])
+      await worker.afterSession()
+    },
+  )
+
+  it('follows only root refresh and releases the receiver hook across reload and teardown', async () => {
+    const { worker } = createHarness()
+    vi.spyOn(PuppeteerCaptureEngine.prototype, 'warmUp').mockResolvedValue()
+    const follow = vi
+      .spyOn(ContextFollower.prototype, 'followCurrentWindow')
+      .mockResolvedValue()
+    const existing = vi.fn()
+    const hooks: Array<(this: unknown, name: string) => unknown> = [existing]
+    const browser = {
+      sessionId: 'first',
+      isBidi: true,
+      capabilities: { browserName: 'chrome' },
+      options: { beforeCommand: hooks },
+    }
+    await worker.before(browser.capabilities, [], browser as never)
+    const command = async (receiver: unknown, name: string) => {
+      await Promise.all(hooks.map((hook) => hook.call(receiver, name)))
+    }
+    await command({ contextId: 'held' }, 'refresh')
+    await command(browser, 'takeScreenshot')
+    expect(follow).not.toHaveBeenCalled()
+    await command(browser, 'refresh')
+    expect(follow).toHaveBeenCalledOnce()
+    await worker.beforeCommand('deleteSession')
+    await command(browser, 'refresh')
+    expect(follow).toHaveBeenCalledOnce()
+    await worker.onReload('first', 'second')
+    await command(browser, 'refresh')
+    expect(follow).toHaveBeenCalledTimes(2)
+    expect(hooks).toHaveLength(2)
+    await worker.afterSession()
+    expect(hooks).toEqual([existing])
+  })
+
+  it('rechecks the negotiated browser even after an eligible W3C request', async () => {
+    const { worker, ensureReady } = createHarness()
+    const warm = vi
+      .spyOn(PuppeteerCaptureEngine.prototype, 'warmUp')
+      .mockResolvedValue()
+    await worker.before(
+      { alwaysMatch: { browserName: 'chrome' } } as WebdriverIO.Capabilities,
+      [],
+      {
+        sessionId: 'unsupported',
+        capabilities: { browserName: 'firefox' },
+      } as never,
+    )
+    expect(warm).not.toHaveBeenCalled()
+    expect(ensureReady).not.toHaveBeenCalled()
+    await worker.afterSession()
+  })
+
   it('drains media before manifest flush and clears browser state after repeated hooks', async () => {
     const harness = createHarness()
     await initializeWorker(harness.worker)

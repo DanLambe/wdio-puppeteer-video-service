@@ -52,6 +52,16 @@ const tabFollowingSegments: ReadonlyArray<
   readonly [string, readonly SegmentExpectation[]]
 > = [
   [
+    'should follow root and held tab refreshes',
+    [
+      { dominant: 'red', tab: [1, 'start'] },
+      { dominant: 'blue', tab: [2, 'command'] },
+      { dominant: 'red', tab: [1, 'command'] },
+      { dominant: 'blue', tab: [2, 'command'] },
+      { dominant: 'red', tab: [1, 'tab-closed'] },
+    ],
+  ],
+  [
     'should follow a held new window',
     [
       { dominant: 'red', tab: [1, 'start'] },
@@ -83,7 +93,6 @@ const tabFollowingSegments: ReadonlyArray<
       { dominant: 'red', tab: [1, 'start'] },
       { dominant: 'blue', tab: [2, 'command'] },
       { dominant: 'red', tab: [1, 'switch-to-window'] },
-      { dominant: 'red', tab: [1, 'switch-failed'] },
     ],
   ],
 ]

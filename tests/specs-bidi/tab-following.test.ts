@@ -7,6 +7,46 @@ const pauseForRecording = async (ms = 1200) => {
 // Each tab paints one solid color, so the runner can decode which tab every
 // segment recorded. The tests drive held browsing contexts without switching.
 describe('Video Recording Service E2E Verification - Tab Following (BiDi)', () => {
+  it('should follow root and held tab refreshes', async () => {
+    const root = await browser.url('/color/red')
+    await pauseForRecording()
+    const tab = heldContext(
+      await browser.newWindow(
+        new URL('/color/blue', await root.getUrl()).href,
+        { type: 'tab' },
+      ),
+    )
+    await tab.$('#act').click()
+    await pauseForRecording()
+
+    // Observe reloads via CDP so the assertions cannot move the recorder.
+    const pages = await (await browser.getPuppeteer()).pages()
+    const origin = async (color: string) => {
+      const page = pages.find((item) => item.url().endsWith(`/color/${color}`))
+      if (!page) {
+        throw new Error(`Missing ${color} tab`)
+      }
+      return page.evaluate(() => performance.timeOrigin)
+    }
+    const red = await origin('red')
+    const blue = await origin('blue')
+    // A held refresh while already recording blue must not detour to red.
+    await tab.refresh()
+    const refreshedBlue = await origin('blue')
+    expect(refreshedBlue).toBeGreaterThan(blue)
+    expect(await origin('red')).toBe(red)
+
+    await browser.refresh()
+    await pauseForRecording()
+    expect(await origin('red')).toBeGreaterThan(red)
+    expect(await origin('blue')).toBe(refreshedBlue)
+    await tab.refresh()
+    await pauseForRecording()
+    expect(await origin('blue')).toBeGreaterThan(refreshedBlue)
+    await tab.closeWindow()
+    await pauseForRecording()
+  })
+
   it('should follow a held new window', async () => {
     // Clicking the red tab turns it green.
     const page = await browser.url('/color/red?then=green')

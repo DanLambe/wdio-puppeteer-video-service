@@ -39,7 +39,7 @@ import {
   PARALLEL_MODE_UNSUPPORTED_REASON,
   usesParallelMode,
 } from './parallel-mode.js'
-import { isChromiumSession } from './protocol.js'
+import { isChromiumSession, readCapabilities } from './protocol.js'
 import { PuppeteerCaptureEngine } from './puppeteer-capture-engine.js'
 import { RecordingController } from './recording-controller.js'
 import {
@@ -87,6 +87,7 @@ export class WdioPuppeteerVideoWorkerRuntime
   private readonly _contextFollower: ContextFollower
   private readonly _config: unknown
   private _followContexts = false
+  private _removeRefreshHook: (() => void) | undefined
   private _isChromium = false
   private _persistentDisabledReason: string | undefined
   private _recordingDisabledReason: string | undefined
@@ -244,6 +245,7 @@ export class WdioPuppeteerVideoWorkerRuntime
     recordingController = this._recordingController
     this._contextFollower = new ContextFollower({
       getBrowser: () => this._captureSession.browser,
+      isTabClosed: (contextId) => this._captureSession.isTabClosed(contextId),
       log: (level, message, details) => {
         this._log(level, message, details)
       },
@@ -346,8 +348,8 @@ export class WdioPuppeteerVideoWorkerRuntime
     }
 
     this._recordingController.setSessionId(browser.sessionId)
-    const caps = browser.capabilities
-    this._isChromium = isChromiumSession(caps)
+    const caps = readCapabilities(browser.capabilities)
+    this._isChromium = isChromiumSession(browser.capabilities)
     this._captureEngine.resetConnection()
     const browserVersion = caps.browserVersion
     const browserName = caps.browserName
@@ -377,7 +379,6 @@ export class WdioPuppeteerVideoWorkerRuntime
       this._disableRecordingForWorker(PARALLEL_MODE_UNSUPPORTED_REASON)
       return
     }
-    this._configureContextFollowing(browser)
     this._ffmpegRuntime.resetForSession()
 
     await this._fileSystem.mkdir(this._options.outputDir).catch((error) => {
@@ -390,6 +391,7 @@ export class WdioPuppeteerVideoWorkerRuntime
     if (this._recordingDisabledReason !== undefined) {
       return
     }
+    this._configureContextFollowing(browser)
     // Wait here, outside every test's timeout, for a just-launched browser to
     // render, and look for FFmpeg meanwhile so the first recording finds it
     // ready.
@@ -476,6 +478,7 @@ export class WdioPuppeteerVideoWorkerRuntime
     } catch (error) {
       failure ??= { error }
     } finally {
+      this._configureContextFollowing(undefined)
       this._captureSession.clearBrowser()
       this._isChromium = false
     }
@@ -516,16 +519,11 @@ export class WdioPuppeteerVideoWorkerRuntime
       if (usesParallelMode(this._config, reloadedBrowser)) {
         this._disableRecordingForWorker(PARALLEL_MODE_UNSUPPORTED_REASON)
       }
-      this._configureContextFollowing(reloadedBrowser)
-    } else {
-      this._contextFollower.reset()
-      this._followContexts = false
     }
-    const capabilities = this._captureSession.browser?.capabilities as
-      | WebdriverIO.Capabilities
-      | undefined
-    const browserVersion = capabilities?.browserVersion
-    const browserName = capabilities?.browserName
+    this._configureContextFollowing(reloadedBrowser)
+    const { browserName, browserVersion } = readCapabilities(
+      reloadedBrowser?.capabilities,
+    )
     this._manifestRecorder?.configureSession({
       sessionId: newSessionId,
       ...(typeof browserName === 'string' ? { browserName } : {}),
@@ -669,11 +667,43 @@ export class WdioPuppeteerVideoWorkerRuntime
    * so recording follows the commands' browsing contexts. Classic sessions
    * keep following WDIO's window commands.
    */
-  private _configureContextFollowing(browser: Browser): void {
+  private _configureContextFollowing(browser: Browser | undefined): void {
+    this._removeRefreshHook?.()
+    this._removeRefreshHook = undefined
     this._contextFollower.reset()
-    this._followContexts =
-      browser.isBidi === true &&
-      this._options.recording.windowChanges === 'segment'
+    this._followContexts = false
+    if (
+      browser?.isBidi !== true ||
+      this._options.recording.windowChanges !== 'segment' ||
+      !this._canUseRecordingHooks()
+    ) {
+      return
+    }
+    this._followContexts = true
+    // WDIO binds service hooks to the service, hiding the command receiver.
+    // A plain hook sees the browser for root refresh and the held context for
+    // tab.refresh(). The latter already sends a targeted browsingContextReload.
+    const hooks = browser.options?.beforeCommand
+    if (!Array.isArray(hooks)) {
+      return
+    }
+    const followRoot = () => {
+      if (this._canRouteCommand()) {
+        return this._contextFollower.followCurrentWindow()
+      }
+    }
+    function beforeRefresh(this: unknown, name: string) {
+      if (name === 'refresh' && this === browser) {
+        return followRoot()
+      }
+    }
+    hooks.push(beforeRefresh)
+    this._removeRefreshHook = () => {
+      const index = hooks.indexOf(beforeRefresh)
+      if (index >= 0) {
+        hooks.splice(index, 1)
+      }
+    }
   }
 
   private _log(level: LogLevel, message: string, details?: unknown): void {

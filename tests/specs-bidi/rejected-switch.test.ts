@@ -22,7 +22,8 @@ describe('Video Recording Service E2E Verification - Rejected Switch (BiDi)', ()
     await browser.switchToWindow(page.contextId)
     await pauseForRecording()
 
-    // Close the blue tab outside WDIO, so the recorder still knows its handle.
+    // CDP sees the close before the cached BiDi tree does. The recorder must
+    // keep the red segment running while WDIO rejects the stale handle.
     const pages = await (await browser.getPuppeteer()).pages()
     const blue = pages.find((candidate) =>
       candidate.url().endsWith('/color/blue'),

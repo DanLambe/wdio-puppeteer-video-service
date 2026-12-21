@@ -1338,6 +1338,17 @@ describe('mixed-browser suites', () => {
     await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
   }
 
+  it('keeps the browser identity and eligibility from W3C alwaysMatch', async () => {
+    const outputDir = await createTempDir()
+    await runWorker(outputDir, '0-1', {
+      alwaysMatch: { browserName: 'chrome', browserVersion: '159' },
+      firstMatch: [{}],
+    })
+    const { fragments } = await readReporterFragments(outputDir, 'mixed-run')
+    expect(fragments[0]?.browser).toEqual({ name: 'chrome', version: '159' })
+    expect(fragments[0]?.notRecordedReason).toBeUndefined()
+  })
+
   it.each([
     {
       name: 'Firefox',

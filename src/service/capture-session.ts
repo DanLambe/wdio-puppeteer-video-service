@@ -1,4 +1,4 @@
-import type { Browser as PuppeteerBrowser } from 'puppeteer-core'
+import type { Page, Browser as PuppeteerBrowser } from 'puppeteer-core'
 import type { Browser } from 'webdriverio'
 import type { ActiveSegment } from './constants.js'
 import type { ScreencastSpool } from './frame-sink.js'
@@ -98,7 +98,18 @@ export interface RetainedSegment {
   readonly tab?: SegmentTab
 }
 
+type TabPage = Pick<Page, 'isClosed'> & {
+  on?(event: 'close', listener: () => void): unknown
+  off?(event: 'close', listener: () => void): unknown
+}
+
+interface TabWatch {
+  readonly page: WeakRef<TabPage>
+  readonly onClose: () => void
+}
+
 export interface AttachCaptureOptions {
+  readonly page?: TabPage
   readonly recorder: ScreencastRecorder
   readonly segment: ActiveSegment
   readonly windowHandle: string | undefined
@@ -119,6 +130,9 @@ export class CaptureSession {
   private readonly stoppedSegments: HeldSegment[] = []
   private activeWindowHandle: string | undefined
   private readonly tabOrdinals = new Map<string, number>()
+  // A cached context can outlive a recording and its closed Page. Only the
+  // connection owns these watches. A closed tab retains just its ID.
+  private readonly tabPages = new Map<string, TabWatch | 'closed'>()
   private readonly tabsBySegment = new Map<number, SegmentTab>()
   private sessionProtocol: SessionProtocol = 'unsupported'
 
@@ -223,11 +237,18 @@ export class CaptureSession {
   }
 
   setConnection(browser: PuppeteerBrowser, protocol: SessionProtocol): void {
+    if (
+      this.connectedPuppeteerBrowser !== browser ||
+      protocol !== this.sessionProtocol
+    ) {
+      this.clearTabWatches()
+    }
     this.connectedPuppeteerBrowser = browser
     this.sessionProtocol = protocol
   }
 
   invalidateConnection(): void {
+    this.clearTabWatches()
     this.connectedPuppeteerBrowser = undefined
     this.sessionProtocol = 'unsupported'
   }
@@ -260,7 +281,57 @@ export class CaptureSession {
     this.startedSegments.add(this.segmentNumber)
     if (options.windowHandle) {
       this.recordSegmentTab(options.windowHandle, options.reason)
+      if (options.page && this.sessionProtocol === 'bidi+cdp') {
+        this.watchTab(options.windowHandle, options.page)
+      }
     }
+  }
+
+  /** Puppeteer can report a closed page before its close event is delivered. */
+  isTabClosed(contextId: string): boolean {
+    const watch = this.tabPages.get(contextId)
+    if (watch === 'closed') {
+      return true
+    }
+    if (!watch?.page.deref()?.isClosed?.()) {
+      return false
+    }
+    watch.onClose()
+    return true
+  }
+
+  private watchTab(contextId: string, page: TabPage): void {
+    const previous = this.tabPages.get(contextId)
+    if (previous && previous !== 'closed') {
+      const oldPage = previous.page.deref()
+      if (oldPage === page) {
+        return
+      }
+      oldPage?.off?.('close', previous.onClose)
+    }
+    const watch: TabWatch = {
+      page: new WeakRef(page),
+      onClose: () => {
+        if (this.tabPages.get(contextId) === watch) {
+          this.tabPages.set(contextId, 'closed')
+          watch.page.deref()?.off?.('close', watch.onClose)
+        }
+      },
+    }
+    this.tabPages.set(contextId, watch)
+    page.on?.('close', watch.onClose)
+    if (page.isClosed?.()) {
+      watch.onClose()
+    }
+  }
+
+  private clearTabWatches(): void {
+    for (const watch of this.tabPages.values()) {
+      if (watch !== 'closed') {
+        watch.page.deref()?.off?.('close', watch.onClose)
+      }
+    }
+    this.tabPages.clear()
   }
 
   detachCapture(): DetachedCapture {

@@ -23,6 +23,7 @@ import {
 import { isFfmpegCloseUnconfirmed } from './ffmpeg-outcome.js'
 import { removeFileWithRetry } from './file-removal.js'
 import type { ScreencastSpool } from './frame-sink.js'
+import { runInternal } from './internal-operation.js'
 import type { ServiceLogger } from './logging.js'
 import { describeError } from './normalization.js'
 import {
@@ -207,12 +208,7 @@ export class PuppeteerCaptureEngine {
     const windowHandle =
       target.contextId ??
       (await browser.getWindowHandle().catch(() => undefined))
-    const page = await this.findPage(
-      browser,
-      puppeteerBrowser,
-      windowHandle,
-      target,
-    )
+    const page = await this.findPage(browser, puppeteerBrowser, windowHandle)
     if (!page) {
       this.log(
         'warn',
@@ -241,28 +237,28 @@ export class PuppeteerCaptureEngine {
     browser: Browser,
     puppeteerBrowser: PuppeteerBrowser,
     windowHandle: string | undefined,
-    target: CaptureTarget,
   ): Promise<Page | undefined> {
+    if (!browser.isBidi) {
+      return this.findSessionPage(browser, puppeteerBrowser)
+    }
+    if (!windowHandle) {
+      return undefined
+    }
     // A BiDi window handle is its top-level browsing context, whose id
     // Chromium shares with the CDP target.
-    if (browser.isBidi && windowHandle) {
-      const page = await findPageByTargetId(puppeteerBrowser, windowHandle, {
-        clock: this.clock,
-      })
-      if (page) {
-        return page
-      }
-      this.log(
-        'debug',
-        `[WdioPuppeteerVideoService] No page has the target id of browsing context ${windowHandle}; finding it by a marker instead.`,
-      )
-      // WDIO's current window is never a stand-in for a requested context,
-      // so its marker goes into that context.
-      if (target.contextId) {
-        return this.findContextPage(browser, puppeteerBrowser, target.contextId)
-      }
+    const page = await findPageByTargetId(puppeteerBrowser, windowHandle, {
+      clock: this.clock,
+    })
+    if (page) {
+      return page
     }
-    return this.findSessionPage(browser, puppeteerBrowser)
+    this.log(
+      'debug',
+      `[WdioPuppeteerVideoService] No page has the target id of browsing context ${windowHandle}; finding it by a marker instead.`,
+    )
+    // After a rejected switch WDIO's root execute can target a stale context.
+    // Mark only the handle we resolved, including on the first capture.
+    return this.findContextPage(browser, puppeteerBrowser, windowHandle)
   }
 
   private async findContextPage(
@@ -352,7 +348,13 @@ export class PuppeteerCaptureEngine {
     if (!puppeteerBrowser) {
       return
     }
-    const page = await this.findSessionPage(browser, puppeteerBrowser)
+    const page = await runInternal(async () =>
+      this.findPage(
+        browser,
+        puppeteerBrowser,
+        browser.isBidi ? await this.currentWindowHandle() : undefined,
+      ),
+    )
     if (!page) {
       return
     }
@@ -491,6 +493,7 @@ export class PuppeteerCaptureEngine {
       }
 
       this.session.attachCapture({
+        page,
         recorder,
         segment: createActiveSegment(output, options.transcodeOptions),
         windowHandle,

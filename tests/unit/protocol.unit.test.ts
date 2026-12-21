@@ -6,6 +6,7 @@ import {
   describeUnsupportedWorker,
   isChromiumSession,
   type ProtocolBrowser,
+  readCapabilities,
 } from '../../src/service/protocol.js'
 
 const chromeCapabilities = {
@@ -24,6 +25,47 @@ describe('WDIO and Puppeteer protocol compatibility', () => {
     expect(isChromiumSession({ browserName: 'firefox' })).toBe(false)
     expect(isChromiumSession(undefined)).toBe(false)
   })
+
+  it('uses defined flat properties without erasing wrapped capabilities with undefined', () => {
+    const caps = {
+      alwaysMatch: {
+        browserName: 'chrome',
+        browserVersion: '158',
+        'wdio:experimentalBiDiCommands': true,
+      },
+      browserName: undefined,
+      browserVersion: '159',
+      'wdio:experimentalBiDiCommands': false,
+    }
+    expect(isChromiumSession(caps)).toBe(true)
+    expect(readCapabilities(caps)).toMatchObject({
+      browserName: 'chrome',
+      browserVersion: '159',
+      'wdio:experimentalBiDiCommands': false,
+    })
+  })
+
+  it.each(['goog:chromeOptions', 'ms:edgeOptions'])(
+    'validates wrapped %s before detecting Chromium and diagnosing CDP',
+    (key) => {
+      for (const value of [undefined, null, false, 'invalid', []]) {
+        expect(
+          isChromiumSession({
+            alwaysMatch: { browserName: 'firefox', [key]: value },
+          }),
+        ).toBe(false)
+      }
+      const capabilities = {
+        alwaysMatch: { [key]: { args: ['--remote-debugging-pipe'] } },
+      } as WebdriverIO.Capabilities
+      expect(
+        describePuppeteerConnectionFailure(
+          { capabilities },
+          new Error('connection failed'),
+        ),
+      ).toContain('remove that argument')
+    },
+  )
 
   it('classifies BiDi control separately from the required CDP capture path', () => {
     expect(
@@ -149,6 +191,26 @@ describe('WDIO and Puppeteer protocol compatibility', () => {
 })
 
 describe('worker eligibility before WDIO constructs the service', () => {
+  it('uses known W3C capabilities without selecting a firstMatch candidate', () => {
+    expect(
+      describeUnsupportedWorker({ alwaysMatch: { 'ms:edgeOptions': {} } }),
+    ).toBeUndefined()
+    expect(
+      describeUnsupportedWorker({
+        alwaysMatch: {},
+        firstMatch: [{ browserName: 'chrome' }, { browserName: 'firefox' }],
+      }),
+    ).toMatch(/Chromium-based/u)
+    expect(
+      describeUnsupportedWorker({
+        alwaysMatch: { capabilities: { browserName: 'chrome' } },
+      }),
+    ).toMatch(/multiremote/u)
+    expect(
+      describeUnsupportedWorker({ alwaysMatch: { browserName: 42 } }),
+    ).toMatch(/Chromium-based/u)
+  })
+
   it('accepts a single Chromium browser', () => {
     expect(describeUnsupportedWorker({ browserName: 'chrome' })).toBeUndefined()
     expect(describeUnsupportedWorker({ 'ms:edgeOptions': {} })).toBeUndefined()

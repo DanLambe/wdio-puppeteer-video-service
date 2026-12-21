@@ -7,6 +7,32 @@ import {
 const bidiCommands = { 'wdio:experimentalBiDiCommands': true }
 
 describe('WebdriverIO parallel mode detection', () => {
+  it('reads experimental commands from alwaysMatch, never a firstMatch guess', () => {
+    const config = {
+      framework: 'mocha',
+      mochaOpts: { parallelMode: 'contexts' },
+    }
+    const wrapped = { alwaysMatch: bidiCommands }
+    expect(
+      usesParallelMode(config, {
+        isBidi: true,
+        requestedCapabilities: wrapped,
+      }),
+    ).toBe(true)
+    expect(
+      usesParallelMode(config, { isBidi: true, capabilities: wrapped }),
+    ).toBe(true)
+    expect(
+      usesParallelMode(config, { isBidi: false, capabilities: wrapped }),
+    ).toBe(false)
+    expect(
+      usesParallelMode(config, {
+        isBidi: true,
+        requestedCapabilities: { firstMatch: [bidiCommands] },
+      }),
+    ).toBe(false)
+  })
+
   it('detects Mocha and Cucumber parallel mode that WDIO will run', () => {
     const browser = { isBidi: true, capabilities: bidiCommands }
 

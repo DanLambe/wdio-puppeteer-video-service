@@ -45,6 +45,7 @@ export interface ContextFollowerBrowser {
 }
 
 export interface ContextFollowerOptions {
+  readonly isTabClosed?: (contextId: string) => boolean
   readonly getBrowser: () => ContextFollowerBrowser | undefined
   readonly log: ServiceLogger
   readonly target: ContextFollowerTarget
@@ -72,9 +73,11 @@ export class ContextFollower {
   private currentWindow: string | undefined
   private decisions = 0
   private readonly getBrowser: () => ContextFollowerBrowser | undefined
+  private readonly isTabClosed: ContextFollowerOptions['isTabClosed']
   /** How the test came to know each context; only ever raised. */
   private readonly levels = new Map<string, ContextLevel>()
   private readonly log: ServiceLogger
+  private readonly windowCloses: { targeted: boolean }[] = []
   private pendingSwitch: PendingSwitch | undefined
   private readonly target: ContextFollowerTarget
   private readonly topLevelByContext = new Map<string, string>()
@@ -92,6 +95,7 @@ export class ContextFollower {
 
   constructor(options: ContextFollowerOptions) {
     this.getBrowser = options.getBrowser
+    this.isTabClosed = options.isTabClosed
     this.log = options.log
     this.target = options.target
   }
@@ -100,6 +104,7 @@ export class ContextFollower {
     this.setCurrentWindow(undefined)
     this.treeGeneration += 1
     this.pendingSwitch = undefined
+    this.windowCloses.length = 0
     this.levels.clear()
     this.topLevelByContext.clear()
   }
@@ -129,6 +134,10 @@ export class ContextFollower {
     commandName: string,
     args: readonly unknown[],
   ): Promise<void> {
+    if (commandName === 'closeWindow') {
+      this.windowCloses.push({ targeted: false })
+      return
+    }
     const signal = classifyCommand(commandName, args)
     if (!signal) {
       return
@@ -160,9 +169,21 @@ export class ContextFollower {
     if (commandName === 'switchToWindow') {
       await this.afterSwitch(error)
     } else if (commandName === 'browsingContextClose') {
+      // A held closeWindow delegates to this command. Its outer hook must
+      // not repeat either the close recovery or the successful resume.
+      const outer = this.windowCloses.at(-1)
+      if (outer) {
+        outer.targeted = true
+      }
       await this.afterContextClose(args, error)
     } else if (commandName === 'closeWindow') {
-      await this.afterCloseWindow(error)
+      const outer = this.windowCloses.pop()
+      // With no paired before hook, only a void success suggests a held close.
+      const handled =
+        outer?.targeted ?? (result === undefined && error === undefined)
+      if (!handled) {
+        await this.afterCloseWindow(error)
+      }
     }
   }
 
@@ -183,17 +204,31 @@ export class ContextFollower {
     }
   }
 
-  private async followCurrentWindow(): Promise<void> {
+  async followCurrentWindow(): Promise<void> {
     const current = await this.readCurrentWindow()
     if (current) {
       await this.follow(current, 'command')
     }
   }
 
+  private ignoreClosedTab(commandName: string, topLevel: string): boolean {
+    if (!this.isTabClosed?.(topLevel)) {
+      return false
+    }
+    this.forgetClosedContext(topLevel)
+    this.traceDecision(commandName, topLevel, 'ignored: page already closed')
+    return true
+  }
+
   private async beforeSwitch(
     commandName: string,
     contextId: string,
   ): Promise<void> {
+    // A cached tree can outlive a background page. Waiting to start capture on
+    // that page delays WDIO's switch past its context-destroyed event (#16385).
+    if (this.ignoreClosedTab(commandName, contextId)) {
+      return
+    }
     // The browser rejects a window it does not know, and the recording stays
     // where it is. A known window is followed before the switch, so capture
     // is ready for the next action; a rejection is undone afterwards.
@@ -244,6 +279,9 @@ export class ContextFollower {
       this.traceDecision(commandName, contextId, 'ignored: not in the tree')
       return
     }
+    if (this.ignoreClosedTab(commandName, topLevel)) {
+      return
+    }
     this.traceDecision(commandName, contextId, `follow ${topLevel} (command)`)
     if (!isScript) {
       // The test drove the tab itself, so its later scripts there are too.
@@ -276,12 +314,7 @@ export class ContextFollower {
       return
     }
     if (signal?.kind === 'close') {
-      // A read still in flight may have seen the closed tab as current, so
-      // its answer is dropped. A different known current window stays.
-      const closedCurrent = signal.contextId === this.currentWindow
-      this.setCurrentWindow(closedCurrent ? undefined : this.currentWindow)
-      this.treeGeneration += 1
-      this.forgetTopLevel(signal.contextId)
+      this.forgetClosedContext(signal.contextId)
     }
     await this.target.resumeAfterClose()
   }
@@ -296,16 +329,6 @@ export class ContextFollower {
       this.topLevelByContext.clear()
     }
     await this.target.resumeAfterClose()
-  }
-
-  /** Forgets a closed tab and its frames, so a lookup no longer finds them. */
-  private forgetTopLevel(contextId: string): void {
-    for (const [context, topLevel] of this.topLevelByContext) {
-      if (topLevel === contextId) {
-        this.topLevelByContext.delete(context)
-      }
-    }
-    this.topLevelByContext.delete(contextId)
   }
 
   /**

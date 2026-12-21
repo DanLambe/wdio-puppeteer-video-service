@@ -57,6 +57,7 @@ const expectedTestTitles = [
   'should record a longer multi-step journey',
   ...(protocol === 'bidi'
     ? [
+        'should follow root and held tab refreshes',
         'should follow a held new window',
         'should follow a tab the page opens',
         'should return to its window when a switch to a closed one is rejected',

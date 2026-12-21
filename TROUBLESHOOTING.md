@@ -198,7 +198,15 @@ the same way, such as "Tab 2 · test command" or "Tabs 1 → 2 → 1" for a merg
   are kept.
 - **A segment starts on the wrong tab just after `switchToWindow`.** A switch
   the browser rejects returns recording to WebdriverIO's current window, with
-  reason `switch-failed`.
+  reason `switch-failed` if the service had already moved away. When Puppeteer
+  confirms the requested tab has closed, the current segment continues.
+- **Root `browser.execute()` reports a missing context after a rejected switch.**
+  We reproduced [WebdriverIO #16385](https://github.com/webdriverio/webdriverio/pull/16385)
+  on BiDi with 10.1.0 and 10.2.0, including with recording disabled. The stale
+  context can persist into the next test. Switch explicitly to a known open
+  handle before running another root script, or use a held tab's `execute`.
+  For BiDi page matching the service marks the resolved context directly if
+  CDP target IDs differ. If it cannot verify that page, it skips the capture.
 - **Classic sessions** (`'wdio:enforceWebDriverClassic': true`) follow window
   commands only, as 1.x did. Commands on a held browsing context do not move
   recording there.

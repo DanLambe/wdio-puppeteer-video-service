@@ -1,3 +1,5 @@
+import { readCapabilities } from './protocol.js'
+
 /**
  * WebdriverIO 10's parallel mode runs a spec file's tests at the same time in
  * one browser session, each in its own window. Recording follows one tab per
@@ -44,9 +46,7 @@ const configuredMode = (config: unknown): string | undefined => {
 
 const enablesBidiCommands = (capabilities: unknown): boolean => {
   return (
-    !!capabilities &&
-    typeof capabilities === 'object' &&
-    Reflect.get(capabilities, 'wdio:experimentalBiDiCommands') === true
+    readCapabilities(capabilities)['wdio:experimentalBiDiCommands'] === true
   )
 }
 

@@ -29,6 +29,7 @@ import {
 import {
   describeUnsupportedWorker,
   MULTIREMOTE_UNSUPPORTED_REASON,
+  readCapabilities,
 } from './service/protocol.js'
 import { trackSpecEntry } from './service/spec-association.js'
 
@@ -309,7 +310,7 @@ const collectErrors = (testStats: TestStats): ReporterErrorDetails[] => {
 const resolveBrowserIdentity = (
   capabilities: WebdriverIO.Capabilities,
 ): ReporterBrowserIdentity => {
-  const record = capabilities as Record<string, unknown>
+  const record = readCapabilities(capabilities)
   const name = readNonEmptyString(record.browserName) ?? 'unknown'
   const version =
     readNonEmptyString(record.browserVersion) ??

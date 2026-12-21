@@ -81,6 +81,123 @@ const createFollower = (
 }
 
 describe('ContextFollower', () => {
+  it.each([
+    ['browsingContextReload', { context: 'tab-b' }],
+    ['browsingContextLocateNodes', { context: 'frame-b1' }],
+    ['scriptCallFunction', { target: { context: 'tab-b' } }],
+  ] as const)(
+    'ignores %s on a closed background tab and evicts its frames',
+    async (name, params) => {
+      const browser = createBrowser()
+      browser.browsingContextGetTree.mockResolvedValue({
+        contexts: [
+          { context: 'tab-a', children: null },
+          {
+            context: 'tab-b',
+            children: [{ context: 'frame-b1', children: [] }],
+          },
+        ],
+      })
+      const target = createTarget()
+      const isTabClosed = vi.fn((id: string) => id === 'tab-b')
+      const follower = new ContextFollower({
+        getBrowser: () => browser,
+        isTabClosed,
+        log: vi.fn(),
+        target,
+      })
+      await follower.afterCommand(
+        'newWindow',
+        [],
+        { contextId: 'tab-b' },
+        undefined,
+      )
+      await follower.afterCommand(
+        'frame',
+        [],
+        { contextId: 'frame-b1' },
+        undefined,
+      )
+      await follower.beforeCommand('switchToWindow', ['tab-a'])
+      await follower.afterCommand('switchToWindow', ['tab-a'], null, undefined)
+
+      await follower.beforeCommand(name, [params])
+      expect(isTabClosed).toHaveBeenCalledWith('tab-b')
+      isTabClosed.mockReturnValue(false)
+      await follower.beforeCommand('browsingContextLocateNodes', [
+        { context: 'frame-b1' },
+      ])
+      await follower.beforeCommand('browsingContextReload', [
+        { context: 'tab-b' },
+      ])
+      expect(target.calls).toEqual([])
+      expect(browser.browsingContextGetTree).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('recovers once from a failed held close and still handles a subsequent void root close', async () => {
+    const target = createTarget('tab-b')
+    const { follower } = createFollower(target)
+    const args = [{ context: 'tab-b' }]
+    const error = new Error('refused')
+    await follower.beforeCommand('closeWindow', [])
+    await follower.beforeCommand('browsingContextClose', args)
+    await follower.afterCommand('browsingContextClose', args, undefined, error)
+    await follower.afterCommand('closeWindow', [], undefined, error)
+    expect(target.calls).toEqual(['stop:tab-b', 'recover:tab-b'])
+    await follower.beforeCommand('closeWindow', [])
+    await follower.afterCommand('closeWindow', [], undefined, undefined)
+    expect(target.calls).toEqual(['stop:tab-b', 'recover:tab-b', 'resume'])
+  })
+
+  it('discards pending close wrappers when the session resets', async () => {
+    const target = createTarget()
+    const { follower } = createFollower(target)
+    await follower.beforeCommand('closeWindow', [])
+    await follower.afterCommand(
+      'browsingContextClose',
+      [{ context: 'tab-b' }],
+      {},
+      undefined,
+    )
+    follower.reset()
+    target.calls.length = 0
+    await follower.afterCommand('closeWindow', [], ['tab-a'], undefined)
+    expect(target.calls).toEqual(['resume'])
+  })
+
+  it('keeps the surviving window and frame cache after a held closeWindow wrapper', async () => {
+    const target = createTarget()
+    const browser = createBrowser()
+    const { follower } = createFollower(target, browser)
+    await follower.afterCommand('getWindowHandle', [], 'tab-a', undefined)
+    await follower.afterCommand(
+      'newWindow',
+      [],
+      { contextId: 'tab-b' },
+      undefined,
+    )
+    await follower.afterCommand(
+      'frame',
+      [],
+      { contextId: 'frame-a1' },
+      undefined,
+    )
+    const close = [{ context: 'tab-b' }]
+    await follower.beforeCommand('closeWindow', [])
+    await follower.beforeCommand('browsingContextClose', close)
+    await follower.afterCommand('browsingContextClose', close, {}, undefined)
+    await follower.afterCommand('closeWindow', [], undefined, undefined)
+
+    await follower.beforeCommand('performActions', [[]])
+    await follower.beforeCommand('browsingContextLocateNodes', [
+      { context: 'frame-a1' },
+    ])
+    expect(target.calls).toEqual(['resume'])
+    expect(browser.getWindowHandle).not.toHaveBeenCalled()
+    expect(browser.browsingContextGetTree).toHaveBeenCalledOnce()
+  })
+
   it('follows a context the test was given, before its command runs', async () => {
     const target = createTarget()
     const { follower } = createFollower(target)
@@ -250,6 +367,32 @@ describe('ContextFollower', () => {
     expect(target.recorded).toBe('tab-a')
   })
 
+  it('ignores a cached switch target already known to have closed outside WDIO', async () => {
+    const target = createTarget()
+    const browser = createBrowser()
+    const follower = new ContextFollower({
+      getBrowser: () => browser,
+      isTabClosed: (contextId) => contextId === 'tab-b',
+      log: vi.fn(),
+      target,
+    })
+    await follower.beforeCommand('switchToWindow', ['tab-a'])
+    await follower.afterCommand('switchToWindow', ['tab-a'], null, undefined)
+    expect(browser.browsingContextGetTree).toHaveBeenCalledOnce()
+
+    await follower.beforeCommand('switchToWindow', ['tab-b'])
+    await follower.afterCommand(
+      'switchToWindow',
+      ['tab-b'],
+      undefined,
+      new Error('closed'),
+    )
+    await follower.beforeCommand('performActions', [[]])
+    expect(target.calls).toEqual([])
+    expect(browser.getWindowHandle).not.toHaveBeenCalled()
+    expect(browser.browsingContextGetTree).toHaveBeenCalledOnce()
+  })
+
   it('returns to the current window when the browser rejects a switch to a closed one', async () => {
     const target = createTarget()
     const browser = createBrowser('tab-a')
@@ -361,9 +504,9 @@ describe('ContextFollower', () => {
     await follower.beforeCommand('switchToWindow', ['tab-a'])
     await follower.beforeCommand('browsingContextClose', close)
     await follower.afterCommand('browsingContextClose', close, null, undefined)
-    await follower.afterCommand('closeWindow', [], null, undefined)
+    await follower.afterCommand('closeWindow', [], undefined, undefined)
 
-    expect(target.calls).toEqual(['stop:tab-a', 'resume', 'resume'])
+    expect(target.calls).toEqual(['stop:tab-a', 'resume'])
   })
 
   it('does not stop when another tab closes', async () => {

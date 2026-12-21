@@ -177,6 +177,11 @@ offline. The service removes its own working files when the run ends.
 - A Chromium-based browser session (Chrome or Edge)
 - FFmpeg supplied by the environment
 
+The worker and reporter recognize Chromium settings in flat capabilities and
+W3C `alwaysMatch`. Put the browser name or vendor options there if you use
+`firstMatch`. The service cannot predict which alternative the driver will
+select. It checks the negotiated browser again at startup and after a reload.
+
 FFmpeg is resolved in this order:
 
 1. `processing.ffmpeg.path`
@@ -464,6 +469,9 @@ the test drives:
   `browser.newWindow()` or `browser.browsingContexts()`, moves recording to
   that tab.
 - `browser.switchToWindow(handle)` moves recording to that window.
+- `browser.refresh()` follows WebdriverIO's current window. A held
+  `tab.refresh()` follows that tab, even when a different window is current.
+  Closing a held tab leaves the other tabs available for subsequent commands.
 - Element-free Classic commands, such as `browser.keys()`, act on WebdriverIO's
   current window, and recording follows them there.
 - A frame is recorded as part of its tab.

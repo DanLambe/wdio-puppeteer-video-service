@@ -155,6 +155,15 @@ describe('WdioPuppeteerVideoService worker adapter', () => {
 
   it('skips workers it can never record before WDIO constructs them', () => {
     expect(
+      WdioPuppeteerVideoService.shouldRun(
+        {},
+        {
+          alwaysMatch: { browserName: 'chrome' },
+          firstMatch: [{}],
+        },
+      ),
+    ).toBe(true)
+    expect(
       WdioPuppeteerVideoService.shouldRun({}, { browserName: 'chrome' }),
     ).toBe(true)
     expect(
