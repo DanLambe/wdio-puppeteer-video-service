@@ -168,6 +168,113 @@ The directory holds the kept videos, `manifest.json` and `video-report.html`,
 which links the videos by relative path, so the downloaded artifact opens
 offline. The service removes its own working files when the run ends.
 
+### Failing CI When a Recording Is Missing
+
+WDIO's exit code covers the tests, not the recordings. WebdriverIO logs an error
+thrown by a service hook and carries on, so `failurePolicy: 'error'` puts the
+error in the log after cleanup but does not make a passing run exit non-zero. To
+fail the job, check `manifest.json` after the run. Save this as
+`verify-recordings.mjs` in the project that has the service installed:
+
+```js
+import { readFileSync, statSync } from 'node:fs'
+import path from 'node:path'
+import { validateVideoManifest } from 'wdio-puppeteer-video-service/manifest'
+
+const [outputDir = 'videos', minimumEntries = '1'] = process.argv.slice(2)
+// Tests your configuration leaves out: `filters` and `attempts: 'retries'`.
+const intendedSkips = new Set(['filtered', 'not-a-retry-attempt'])
+const problems = []
+
+const hasContent = (file) => {
+  const stats = statSync(path.join(outputDir, file), { throwIfNoEntry: false })
+  return stats !== undefined && stats.size > 0
+}
+
+const checkEntry = ({ attempt, capture, processing, spec, test }) => {
+  const report = (problem) => {
+    problems.push(`${test?.name ?? spec} (attempt ${attempt}): ${problem}`)
+  }
+  const { decision, final, reason, segments } = capture
+  if (decision === 'failed') {
+    report(`capture failed: ${reason}`)
+  }
+  if (decision === 'skipped' && !intendedSkips.has(reason)) {
+    report(`not recorded: ${reason}`)
+  }
+  // Separate from the capture: a failed merge or transcode keeps the original,
+  // so its capture is still 'recorded'. 'pending' work never finished.
+  if (['failed', 'pending'].includes(processing.outcome)) {
+    report(`processing ${processing.outcome}: ${processing.reason ?? 'no reason'}`)
+  }
+  const files = [...segments, ...(final ? [final] : [])].map((file) => file.path)
+  if (decision === 'recorded' && files.length === 0) {
+    report('no video is listed')
+  }
+  for (const file of files.filter((name) => !hasContent(name))) {
+    report(`${file} is missing or empty`)
+  }
+}
+
+let manifest
+try {
+  manifest = JSON.parse(readFileSync(path.join(outputDir, 'manifest.json'), 'utf8'))
+  problems.push(...validateVideoManifest(manifest).errors)
+} catch (error) {
+  problems.push(`manifest.json cannot be read: ${error.message}`)
+}
+if (problems.length === 0) {
+  if (manifest.runs.length !== 1) {
+    problems.push(`expected one run, found ${manifest.runs.length}`)
+  }
+  const entries = manifest.runs.flatMap((run) => run.entries)
+  if (entries.length < Number(minimumEntries)) {
+    problems.push(`expected ${minimumEntries} entries, found ${entries.length}`)
+  }
+  if (manifest.runs.some((run) => run.diagnostics?.length > 0)) {
+    problems.push('some manifest entries were lost')
+  }
+  entries.forEach(checkEntry)
+}
+for (const problem of problems) {
+  console.error(problem)
+}
+process.exitCode = problems.length > 0 ? 1 : 0
+```
+
+Run it in its own step, so a failing test step still fails the job and the
+recordings are checked either way:
+
+```yaml
+- name: Run tests
+  run: npx wdio run wdio.conf.ts
+- name: Check recordings
+  if: ${{ !cancelled() }}
+  run: node verify-recordings.mjs videos 12
+```
+
+In a single shell step, keep the tests' own exit code:
+
+```bash
+tests=0; npx wdio run wdio.conf.ts || tests=$?
+recordings=0; node verify-recordings.mjs videos 12 || recordings=$?
+exit $(( tests != 0 ? tests : recordings ))
+```
+
+- **Use a new `outputDir` for each run**, or delete it first. The manifest keeps
+  earlier runs, and an old one would otherwise stand in for a run that recorded
+  nothing. To share a directory, select your run by its `id` instead of
+  requiring exactly one.
+- **The second argument is the fewest entries you expect.** There is one per
+  test attempt, or per recording with `scope: 'spec'`. Workers that never start
+  the service, such as those on non-Chromium browsers, write none, so only this
+  number shows that they are missing.
+- **Discarded recordings and the two listed skips pass.** Any other skip, such
+  as a browser without a CDP endpoint, is a problem.
+- **It does not see reporter or Allure errors.** A failed HTML report or
+  attachment is only logged. Check that `video-report.html` exists if you
+  depend on it.
+
 ## Prerequisites
 
 - Node.js 26.12.1 or newer, or Node.js 24.22.1 through 24.x. CI targets the latest 26.x and checks compatibility on the latest 24.x.
@@ -192,7 +299,7 @@ FFmpeg is resolved in this order:
    project
 
 FFmpeg 4.4 (Ubuntu 22.04's package) and later are supported; release
-validation covers 4.4 and the bundled `ffmpeg-static` build. Recordings are
+validation covers 4.4, the `ffmpeg-static` build and Ubuntu 26.04's package. Recordings are
 VP9 in 4:2:0 color (`yuv420p`), the profile browsers, Safari and hardware
 decoders all play.
 
@@ -214,7 +321,7 @@ Top-level options:
   including for custom lock paths inside `outputDir`.
 - `profile` (`'default' | 'parallel' | 'ci'`, default `'default'`): grouped preset. Explicit values always win.
 - `logLevel` (`'trace' | 'debug' | 'info' | 'warn' | 'error' | 'silent'`): inherits WDIO when omitted, with a `'warn'` fallback.
-- `failurePolicy` (`'warn' | 'error'`, default `'warn'`): recording, post-processing, manifest, report, and integration failures warn or throw only after applicable cleanup finishes and recoverable source media is preserved.
+- `failurePolicy` (`'warn' | 'error'`, default `'warn'`): recording, post-processing, manifest, report, and integration failures warn or throw only after applicable cleanup finishes and recoverable source media is preserved. WebdriverIO logs an error thrown by a service hook without changing its exit code, so `'error'` alone does not fail a passing run; see [Failing CI When a Recording Is Missing](#failing-ci-when-a-recording-is-missing).
 
 `recording`:
 
@@ -311,12 +418,22 @@ timeout. Directory-creation failures fail immediately with the path and cause.
 
 - Presence enables lazy loading of the optional `@wdio/allure-reporter` peer.
 - `attach` (`'failures' | 'retained'`, default `'failures'`) attaches failed-test media only or every retained recording.
-- `maxBytes` optionally skips an individual attachment exceeding the configured byte size. There is no default cap, so every eligible recording is attached. Each attachment is read into memory whole, because the Allure reporter accepts attachment content as a buffer rather than a stream, so on CI set `maxBytes` to a size the runner can hold — the example above uses `25000000`. An oversize attachment is skipped with a warning; its recording is still retained on disk and still listed in the manifest and the static report.
+- `maxBytes` optionally skips an individual attachment exceeding the configured byte size. There is no default cap, so every eligible recording is attached. Each attachment is read into memory whole, because the Allure reporter accepts attachment content as a buffer rather than a stream, so on CI set `maxBytes` to a size the runner can hold, as in the example below. An oversize attachment is skipped with a warning; its recording is still retained on disk and still listed in the manifest and the static report.
 - Requires `recording.scope: 'test'` and `processing.timing: 'after-test'`. Spec-scoped and after-worker configurations are rejected before browser startup because the final media would not be available while the correct Allure test is active.
 - Attachment errors warn by default. `failurePolicy: 'error'` raises them only after recording cleanup finishes.
 - Attachments use `video/webm` or `video/mp4` according to the retained file. The normal Allure reporter must also be present in WDIO's `reporters` list.
 
 ```typescript
+services: [
+  [
+    'puppeteer-video',
+    {
+      outputDir: 'videos',
+      // Skip attachments over 25 MB.
+      integrations: { allure: { attach: 'failures', maxBytes: 25_000_000 } },
+    },
+  ],
+],
 reporters: [
   'spec',
   ['allure', { outputDir: 'allure-results' }],
@@ -452,8 +569,10 @@ and are not options.
   spool's volume is read when a segment starts and after each further 16 MiB
   it spools. Below 2 GiB the segment continues as live encoding and the
   recording's later segments start live; below 512 MiB a segment that is still
-  spooling stops capture and the recording is reported as incomplete. A reading
-  that fails is ignored. This is a sample, not a reservation: workers can each
+  spooling stops capture and the recording is reported as incomplete. The
+  512 MiB floor does not apply while a segment is replaying its spool into a live
+  encoder: until the replay catches up, the spool can keep growing on the low
+  disk, up to the 1 GiB limit. A reading that fails is ignored. This is a sample, not a reservation: workers can each
   spend the same free space, and a segment that continues as live encoding
   still writes its video to the same disk. An output that cannot be written
   (`ENOSPC`) is reported as incomplete too.
@@ -996,13 +1115,13 @@ The repository uses an ephemeral two-origin fixture server; E2E runs never
 depend on a public website. Fixtures cover static and animated pages, same- and
 cross-origin frames, dialogs, viewport changes, tabs, and target closure.
 
-- `npm run test:e2e:both`: multipart and merged Mocha runs in WebDriver BiDi, including tab following with decoded per-segment colors. `test:e2e:classic` runs the window-switching suite under classic WebDriver, `test:e2e:merge-kept` merges while keeping the segments, and `test:e2e:edge` runs the BiDi suite on Edge.
+- `npm run test:e2e:both`: multipart and merged Mocha runs in WebDriver BiDi, including tab following with decoded per-segment colors. `test:e2e:classic` runs the window-switching suite under classic WebDriver, `test:e2e:merge-kept` merges while keeping the segments, and `test:e2e:edge` runs the BiDi suite on Edge. `test:e2e:experimental` runs it with `'wdio:experimentalBiDiCommands': true`, without two tests that WebdriverIO itself fails there. Set `WDIO_FORCE_TARGET_MISS=1` to make every page lookup by target ID fail, so each tab is found by its marker.
 - `npm run test:e2e:parallel`: `parallelMode` (`contexts` and `userContexts`) in Mocha and Cucumber is reported as skipped, not recorded.
 - `npm run test:e2e:faults`: an injected capture-start failure on a driven tab leaves the recording `failed` with `capture-incomplete`.
 - `npm run test:e2e:frameworks`: Jasmine and Cucumber runs.
 - `npm run test:e2e:capture`: Chrome BiDi/classic, exact crop/scale dimensions, speed duration, viewport restoration, static-page priming, Edge smoke, bounded capture width, decoded-pixel crop region, and retained-file metadata checks.
 - `npm run test:e2e:capture:metadata`: high-DPI, odd-size fractional scaling, H264 padding, and custom-filter dimensions compared with Manifest v1.
-- `npm run test:e2e:advanced`: retry policies, spec scope, window changes, naming, deferred merge, filters, retention, global concurrency, and FFmpeg failure preservation.
+- `npm run test:e2e:advanced`: retry policies, spec scope, window changes, naming, deferred merge, filters, retention, global concurrency, and FFmpeg failure preservation. Set `WDIO_CAPTURE_ENCODING` to `auto` or `deferred` to run a mode with that encoding, and `WDIO_SPOOL_PROMOTE_BYTES` to a small number of bytes to continue its spools as live encoding.
 - Advanced retry mode also opens the generated report through `file://` with network access disabled and verifies filtering, CSP, and actual video playback.
 - `npm run test:consumer`: builds declarations and compiles an ESM package consumer.
 - `npm run test:consumer:e2e`: installs a tarball into a fresh consumer with normal peer resolution, then verifies package-name WDIO registration, decoded media, Manifest v1, the HTML report, and Allure attachments. Under BiDi it also follows a held tab and checks which tab each segment shows. Use `-- --peers minimum --protocol bidi` (or `latest` / `classic`) to select the compatibility leg, and `--priming off` to record without frame priming, as the `ci` profile does. The existing peer-free import check remains separate.

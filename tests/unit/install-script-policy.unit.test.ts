@@ -144,6 +144,51 @@ describe('install script policy in CI', () => {
     )
   })
 
+  it('runs every capture encoding on both platforms', async () => {
+    const pullRequest = splitJobs(
+      await readWorkflow('pull-request-checks.yaml'),
+    )
+    const validation = splitJobs(await readWorkflow('release-validation.yaml'))
+    for (const job of [pullRequest.get('e2e'), validation.get('advanced')]) {
+      expect(job).toMatch(
+        /WDIO_CAPTURE_ENCODING: auto\n +run: .+advanced:retention && .+advanced:failure-burst\n/u,
+      )
+      expect(job).toMatch(
+        /WDIO_CAPTURE_ENCODING: deferred\n +run: .+advanced:session-reload\n/u,
+      )
+      expect(job).toMatch(
+        /WDIO_SPOOL_PROMOTE_BYTES: '\d+'\n +run: .+advanced:retention\n/u,
+      )
+    }
+    expect(validation.get('advanced')).toMatch(/os: windows-latest/u)
+  })
+
+  it('follows tabs without matching target ids on both supported stacks', async () => {
+    const pullRequest = splitJobs(
+      await readWorkflow('pull-request-checks.yaml'),
+    )
+    const validation = splitJobs(await readWorkflow('release-validation.yaml'))
+    const forcedMiss =
+      /WDIO_FORCE_TARGET_MISS: '1'\n +run: corepack npm run test:e2e\n/u
+    expect(pullRequest.get('e2e')).toMatch(forcedMiss)
+    expect(validation.get('support-floor')).toMatch(forcedMiss)
+    expect(validation.get('frameworks')).toMatch(
+      /command: test:e2e\n +targetMiss: '1'\n/u,
+    )
+    for (const job of [pullRequest.get('e2e'), validation.get('frameworks')]) {
+      expect(job).toContain('test:e2e:experimental\n')
+    }
+  })
+
+  it('requires direct MP4 support where it runs those tests', async () => {
+    const job = splitJobs(await readWorkflow('release-validation.yaml')).get(
+      'ffmpeg-direct-mp4',
+    )
+    expect(job).toContain('runs-on: ubuntu-26.04')
+    expect(job).toContain("WDIO_REQUIRE_DIRECT_MP4: '1'")
+    expect(job).toContain('npm run test:integration:timeline')
+  })
+
   it('keeps the repository min-release-age policy in every workflow', async () => {
     const [npmConfig, names] = await Promise.all([
       fs.readFile('.npmrc', 'utf8'),

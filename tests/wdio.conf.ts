@@ -6,6 +6,7 @@ import {
   assertNoSpoolsLeft,
   readCaptureEncoding,
 } from './utils/capture-encoding.js'
+import { EXPERIMENTAL_UNSUPPORTED_TITLES } from './utils/experimental-commands.js'
 import { requireFixtureBaseUrl } from './utils/fixture-environment.js'
 import { videoServiceModulePath } from './utils/service-module.js'
 import { assertVideoArtifacts } from './utils/video-artifact-assertions.js'
@@ -23,6 +24,7 @@ const expectVideos = !['0', 'false', 'no'].includes(
 // WebDriver BiDi is WDIO 10's default; the Classic suite keeps WDIO's window
 // and frame switch commands covered.
 const protocol = process.env.WDIO_PROTOCOL === 'classic' ? 'classic' : 'bidi'
+const experimentalCommands = process.env.WDIO_PROTOCOL === 'experimental'
 // Edge runs the same suites, so its BiDi contexts are checked against the
 // pages the service records, not only Chrome's.
 const edge = process.env.WDIO_BROWSER === 'edge'
@@ -49,6 +51,7 @@ const expectedTestTitles = [
   'should record a simple navigation',
   'should handle iframe switching',
   'should handle a cross-origin iframe',
+  'should record a tab whose cross-origin iframe is entered after a switch',
   'should handle multiple tabs and closing tabs',
   'should tolerate a browser target closing itself',
   'should handle alert, confirm, and prompt dialogs',
@@ -61,9 +64,13 @@ const expectedTestTitles = [
         'should follow a held new window',
         'should follow a tab the page opens',
         'should return to its window when a switch to a closed one is rejected',
+        'should record the test after a rejected switch',
       ]
     : []),
-]
+].filter(
+  (title) =>
+    !experimentalCommands || !EXPERIMENTAL_UNSUPPORTED_TITLES.includes(title),
+)
 
 export const config: WebdriverIO.Config = {
   //
@@ -94,6 +101,9 @@ export const config: WebdriverIO.Config = {
     {
       ...(protocol === 'classic'
         ? { 'wdio:enforceWebDriverClassic': true }
+        : {}),
+      ...(experimentalCommands
+        ? { 'wdio:experimentalBiDiCommands': true }
         : {}),
       ...(edge
         ? {
@@ -160,6 +170,9 @@ export const config: WebdriverIO.Config = {
   mochaOpts: {
     ui: 'bdd',
     timeout: 60000,
+    ...(experimentalCommands
+      ? { grep: EXPERIMENTAL_UNSUPPORTED_TITLES.join('|'), invert: true }
+      : {}),
   },
   onPrepare: async () => {
     await emptyDir(resultsDir)

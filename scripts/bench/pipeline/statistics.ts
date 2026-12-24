@@ -268,7 +268,6 @@ export const percentile = (values: number[], fraction: number): number => {
 }
 
 export interface SwitchingBudget {
-  readonly crossingP50Ms?: number
   readonly crossingP95Ms: number
   readonly sameTabMs: number
 }
@@ -276,13 +275,11 @@ export interface SwitchingBudget {
 /**
  * Written before the first 2.0 measurement: milliseconds a recorded run adds
  * to each tab crossing and to a same-tab command, compared with recording off.
+ * The proposed 600 ms p50 for 2 workers was never accepted, so the p50 is
+ * reported but not judged.
  */
 export const SWITCHING_BUDGETS: Readonly<Record<string, SwitchingBudget>> = {
-  '2cpu-2worker-all': {
-    crossingP50Ms: 600,
-    crossingP95Ms: 1_000,
-    sameTabMs: 20,
-  },
+  '2cpu-2worker-all': { crossingP95Ms: 1_000, sameTabMs: 20 },
   '2cpu-4worker-all': { crossingP95Ms: 2_000, sameTabMs: 20 },
 }
 
@@ -325,8 +322,6 @@ export const compareSwitching = (runs: RunResult[], requiredPairs = 5) => {
     const withinBudget =
       budget !== undefined &&
       crossingP95Ms <= budget.crossingP95Ms &&
-      (budget.crossingP50Ms === undefined ||
-        crossingP50Ms <= budget.crossingP50Ms) &&
       sameTabMs <= budget.sameTabMs
     return {
       workload,

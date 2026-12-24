@@ -69,6 +69,9 @@ const passthrough = resolveTimestampPassthroughArgs(
 )
 // Direct MP4 recording needs `-movflags hybrid_fragmented` (FFmpeg 7.1+).
 const directMp4 = await probeDirectMp4Support(ffmpegPath)
+if (process.env.WDIO_REQUIRE_DIRECT_MP4 === '1' && !directMp4) {
+  throw new Error(`${ffmpegPath} cannot record MP4 directly`)
+}
 let directory = ''
 
 beforeAll(async () => {

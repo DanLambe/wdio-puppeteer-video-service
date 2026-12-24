@@ -545,9 +545,11 @@ must be diagnosed from the preserved source media and FFmpeg logs.
 
 The launcher preserves existing valid run records in `manifest.json`. A
 truncated, malformed, or unsupported future-schema manifest is not overwritten;
-manifest aggregation and report generation warn and stop under
-`failurePolicy: 'warn'`, or fail the run under `'error'`. Move the invalid file
-aside, inspect or recover it, and rerun to create a new manifest. Long-lived
+manifest aggregation and report generation stop with a warning under
+`failurePolicy: 'warn'`, or with an error under `'error'`. WebdriverIO logs that
+error and keeps the tests' exit code, so check the manifest to fail a CI job
+([recipe](README.md#failing-ci-when-a-recording-is-missing)). Move the invalid
+file aside, inspect or recover it, and rerun to create a new manifest. Long-lived
 output directories accumulate run records until the manifest is archived or
 removed explicitly.
 

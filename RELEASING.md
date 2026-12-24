@@ -111,10 +111,14 @@ A fix that applies to both majors lands on `master` first and is then ported to
    minimum/latest peer checks, Chrome BiDi/classic capture, Edge smoke, all
    three WDIO frameworks, package validation, coverage, and SBOM generation.
    Advanced behavior runs fully on Linux and as a bounded Windows subset:
-   deferred merge, global concurrency, FFmpeg failure/source preservation, and
-   retention discard. The Windows job also verifies real process-tree termination
+   deferred merge, global concurrency, FFmpeg failure/source preservation,
+   retention, and a burst of failures. Both systems repeat retention and the
+   burst with automatic encoding, session reloads with deferred encoding, and
+   retention with spools promoted to live encoding. The timeline tests also run
+   on Ubuntu 22.04's FFmpeg 4.4 and, with direct MP4 required, on Ubuntu 26.04's. The Windows job also verifies real process-tree termination
    using two short-lived test-owned Node processes. PR checks run the same subset
-   plus targeted ownership/publication/worker tests; this adds one Windows job,
+   (the encoding repeats on Linux only) plus targeted
+   ownership/publication/worker tests; this adds one Windows job,
    not another dependency/browser matrix.
 3. Dispatch `Publish To npm` from `master`, select `prerelease` or `stable`, and
    provide both successful run IDs. The workflow rejects a stable version on

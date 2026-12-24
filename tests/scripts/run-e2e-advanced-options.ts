@@ -50,11 +50,11 @@ type AdvancedMode =
   | 'session-reload-spec'
 
 // Each test moves tab twice: part 1 on the first tab, part 2 on the second,
-// part 3 back on the first.
+// part 3 back on the first once the test closes the second.
 const RETAINED_TAB_STEPS = JSON.stringify([
   [1, 'start'],
   [2, 'switch-to-window'],
-  [1, 'switch-to-window'],
+  [1, 'tab-closed'],
 ])
 
 const assertRetentionEntries = async (resultsDir: string): Promise<void> => {

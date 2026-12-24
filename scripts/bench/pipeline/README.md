@@ -66,8 +66,8 @@ after the first action, or films the wrong tab, fails even when its colors look
 right. The expected sequence comes from the workload's definition, not from the
 manifest. Segments are decoded four at a time after the measured interval. `comparison.json` pools every crossing's added
 latency, its candidate time less the pair's median recording-disabled time, and
-gates its p50 and p95 and the added cost of a same-tab command against
-`SWITCHING_BUDGETS` in `statistics.ts`.
+gates its p95 and the added cost of a same-tab command against
+`SWITCHING_BUDGETS` in `statistics.ts`. The p50 is reported for information.
 
 Each of five pairs runs recording disabled, baseline, and candidate sequentially.
 Alternate pairs reverse the order. Run on an otherwise idle host, and compare

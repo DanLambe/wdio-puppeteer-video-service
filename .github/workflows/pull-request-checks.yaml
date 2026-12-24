@@ -60,7 +60,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -104,8 +104,36 @@ jobs:
       - name: Run E2E Tests
         run: corepack npm run test:e2e:both && corepack npm run test:e2e:frameworks && corepack npm run test:e2e:advanced
 
+      # The suites above record with the default `capture.encoding: 'live'`.
+      - name: Verify Automatic Encoding Keeps Failed Recordings
+        env:
+          WDIO_CAPTURE_ENCODING: auto
+        run: corepack npm run test:e2e:advanced:retention && corepack npm run test:e2e:advanced:failure-burst
+
+      - name: Verify Deferred Encoding Across Session Reloads
+        env:
+          WDIO_CAPTURE_ENCODING: deferred
+        run: corepack npm run test:e2e:advanced:session-reload
+
+      # A tiny promote limit moves every spool to a live encoder mid-recording.
+      - name: Verify Spool Promotion To Live Encoding
+        env:
+          WDIO_CAPTURE_ENCODING: deferred
+          WDIO_SPOOL_PROMOTE_BYTES: '65536'
+        run: corepack npm run test:e2e:advanced:retention
+
       - name: Run WebDriver Classic E2E Tests
         run: corepack npm run test:e2e:classic
+
+      - name: Verify Experimental BiDi Commands
+        run: corepack npm run test:e2e:experimental
+
+      # Every page lookup by target id is made to miss, so each tab must be
+      # found by its marker.
+      - name: Verify Tab Following Without Matching Target Ids
+        env:
+          WDIO_FORCE_TARGET_MISS: '1'
+        run: corepack npm run test:e2e
 
       - name: Verify Merge That Keeps Segments
         run: corepack npm run test:e2e:merge-kept
