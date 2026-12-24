@@ -3,6 +3,7 @@ import type { ManifestEntryV1, ManifestTab } from '../../src/manifest.js'
 import {
   findTabProvenanceProblems,
   readEntryTabs,
+  returnsAfterClosingTab,
   toTabSteps,
 } from '../utils/tab-provenance.js'
 
@@ -31,6 +32,39 @@ const mergedFile = (tabs?: ManifestTab[]) => ({
   mimeType: 'video/webm' as const,
   size: 1,
   ...(tabs ? { tabs } : {}),
+})
+
+describe('return to the first tab after closing the second', () => {
+  const journey = (...tabs: Array<ManifestTab | undefined>): ManifestEntryV1 =>
+    entry({ segments: tabs.map((each, index) => segment(index + 1, each)) })
+  const start = tab(1, 'start')
+  const second = tab(2, 'switch-to-window')
+
+  it.each(['tab-closed', 'switch-to-window'] as const)(
+    'accepts a return for %s',
+    (reason) => {
+      expect(
+        returnsAfterClosingTab(journey(start, second, tab(1, reason))),
+      ).toBe(true)
+    },
+  )
+
+  it.each<[string, Array<ManifestTab | undefined>]>([
+    ['another return reason', [start, second, tab(1, 'command')]],
+    ['no return', [start, second]],
+    ['a return to the second tab', [start, second, tab(2, 'tab-closed')]],
+    ['a return to a third tab', [start, second, tab(3, 'switch-to-window')]],
+    [
+      'a return to another tab under the first number',
+      [start, second, tab(1, 'tab-closed', 'hash-3')],
+    ],
+    ['another first reason', [tab(1, 'command'), second, tab(1, 'tab-closed')]],
+    ['another second reason', [start, tab(2, 'command'), tab(1, 'tab-closed')]],
+    ['an extra part', [start, second, tab(1, 'tab-closed'), second]],
+    ['a part without its tab', [start, second, undefined]],
+  ])('rejects %s', (_label, tabs) => {
+    expect(returnsAfterClosingTab(journey(...tabs))).toBe(false)
+  })
 })
 
 describe('tab provenance checks', () => {

@@ -104,7 +104,10 @@ const healthy = [
   entry('first try', { decision: 'skipped', reason: 'not-a-retry-attempt' }),
 ]
 
-/** Runs the recipe on a fresh output directory holding `kept.webm`. */
+/**
+ * Runs the recipe on a fresh output directory holding `kept.webm` and three
+ * entries that are not videos: an empty file, a directory and a broken link.
+ */
 const verify = async (
   manifest: string | readonly ManifestRunV1[] | undefined,
   ...args: string[]
@@ -112,6 +115,11 @@ const verify = async (
   const outputDir = await fs.mkdtemp(path.join(project, 'videos-'))
   await fs.writeFile(path.join(outputDir, 'kept.webm'), 'video')
   await fs.writeFile(path.join(outputDir, 'empty.webm'), '')
+  await fs.mkdir(path.join(outputDir, 'directory.webm'))
+  // A link to itself: reading its size throws. Windows needs no rights for a
+  // junction, and other systems ignore the type.
+  const loop = path.join(outputDir, 'loop.webm')
+  await fs.symlink(loop, loop, 'junction')
   if (manifest !== undefined) {
     await fs.writeFile(
       path.join(outputDir, 'manifest.json'),
@@ -186,7 +194,35 @@ describe('README recipe for failing CI on missing recordings', () => {
     [
       'a listed file that is gone',
       entry('gone', { segments: [video('gone.webm')] }),
-      'gone (attempt 1): gone.webm is missing or empty',
+      'gone (attempt 1): gone.webm is missing, empty or not a file',
+    ],
+    [
+      'a missing one-piece video, once',
+      entry('one piece', {
+        segments: [video('gone.webm')],
+        final: video('gone.webm'),
+      }),
+      'one piece (attempt 1): gone.webm is missing, empty or not a file',
+    ],
+    [
+      'a directory in place of a video',
+      entry('folder', { segments: [video('directory.webm')] }),
+      'folder (attempt 1): directory.webm is missing, empty or not a file',
+    ],
+    [
+      'a shortened video',
+      entry('short', { segments: [{ ...video('kept.webm'), size: 9 }] }),
+      'short (attempt 1): kept.webm has 5 bytes, but the manifest lists 9',
+    ],
+    [
+      'a failed capture without a reason',
+      entry('unexplained', { decision: 'failed' }),
+      'unexplained (attempt 1): capture failed: no reason',
+    ],
+    [
+      'a skip without a reason',
+      entry('unexplained', { decision: 'skipped' }),
+      'unexplained (attempt 1): not recorded: no reason',
     ],
     [
       'a final file that is empty',
@@ -194,7 +230,7 @@ describe('README recipe for failing CI on missing recordings', () => {
         segments: [video('kept.webm')],
         final: video('empty.webm'),
       }),
-      'empty (attempt 1): empty.webm is missing or empty',
+      'empty (attempt 1): empty.webm is missing, empty or not a file',
     ],
   ])('fails on %s', async (_label, problem, message) => {
     const result = await verify([run([...healthy, problem])])
@@ -233,6 +269,31 @@ describe('README recipe for failing CI on missing recordings', () => {
     expect(result.code).toBe(1)
     expect(result.problems).toContain(message)
   })
+
+  it('checks the remaining files after one that cannot be read', async () => {
+    const result = await verify([
+      run([
+        entry('unreadable', { segments: [video('loop.webm')] }),
+        entry('gone', { segments: [video('gone.webm')] }),
+      ]),
+    ])
+    expect(result.code).toBe(1)
+    expect(result.problems).toContain(
+      'unreadable (attempt 1): loop.webm cannot be checked: ELOOP',
+    )
+    expect(result.problems).toContain('gone (attempt 1): gone.webm')
+  })
+
+  it.each(['', ' ', 'abc', '0', '-1', '1.5', '1e999'])(
+    'rejects %j as the fewest entries expected',
+    async (minimum) => {
+      for (const entries of [[], healthy]) {
+        const result = await verify([run(entries)], minimum)
+        expect(result.code).toBe(1)
+        expect(result.problems).toContain('usage: node verify-recordings.mjs')
+      }
+    },
+  )
 
   it('fails when fewer entries exist than expected', async () => {
     const result = await verify([run(healthy)], '5')

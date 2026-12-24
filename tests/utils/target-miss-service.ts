@@ -16,6 +16,9 @@ if (!missLog) {
   throw new TypeError('WDIO_TARGET_MISS_LOG must name a file')
 }
 
+/** Page prototypes already altered, so no second hook doubles the log. */
+const alteredPrototypes = new WeakSet<object>()
+
 const alterTargetIds = (session: CDPSession): void => {
   const { send } = session
   const altered = async (...args: unknown[]): Promise<unknown> => {
@@ -44,11 +47,14 @@ export default class TargetMissService extends WdioPuppeteerVideoWorkerRuntime {
     }
     // Pages share a prototype, so tabs opened later are covered too.
     const prototype: typeof page = Object.getPrototypeOf(page)
-    const { createCDPSession } = prototype
-    prototype.createCDPSession = async function (this: typeof page) {
-      const session = await createCDPSession.call(this)
-      alterTargetIds(session)
-      return session
+    if (!alteredPrototypes.has(prototype)) {
+      alteredPrototypes.add(prototype)
+      const { createCDPSession } = prototype
+      prototype.createCDPSession = async function (this: typeof page) {
+        const session = await createCDPSession.call(this)
+        alterTargetIds(session)
+        return session
+      }
     }
     await super.before(capabilities, specs, browser)
   }

@@ -19,8 +19,7 @@ import {
   terminalColor,
 } from '../utils/segment-colors.js'
 import {
-  findTabProvenanceProblems,
-  readEntryTabs,
+  returnsAfterClosingTab,
   type TabStep,
   toTabSteps,
 } from '../utils/tab-provenance.js'
@@ -48,14 +47,6 @@ type AdvancedMode =
   | 'tail-frame'
   | 'session-reload'
   | 'session-reload-spec'
-
-// Each test moves tab twice: part 1 on the first tab, part 2 on the second,
-// part 3 back on the first once the test closes the second.
-const RETAINED_TAB_STEPS = JSON.stringify([
-  [1, 'start'],
-  [2, 'switch-to-window'],
-  [1, 'tab-closed'],
-])
 
 const assertRetentionEntries = async (resultsDir: string): Promise<void> => {
   const manifestValue: unknown = JSON.parse(
@@ -97,9 +88,7 @@ const assertRetentionEntries = async (resultsDir: string): Promise<void> => {
     retainedEntry.processing.operation !== 'transcode' ||
     parts.map((part) => part?.[1]).join() !== '1,2,3' ||
     segments.some((segment) => segment.mimeType !== 'video/mp4') ||
-    JSON.stringify(toTabSteps(readEntryTabs(retainedEntry))) !==
-      RETAINED_TAB_STEPS ||
-    findTabProvenanceProblems(retainedEntry).length > 0
+    !returnsAfterClosingTab(retainedEntry)
   ) {
     throw new Error(
       `[e2e:advanced] failing retention entry should keep three transcoded parts with their tabs, got ${JSON.stringify(retainedEntry?.capture)}`,
@@ -142,8 +131,7 @@ const assertFailureBurstEntries = async (resultsDir: string): Promise<void> => {
       entry.capture.decision !== 'recorded' ||
       entry.result !== 'failed' ||
       parts.join() !== '1,2,3' ||
-      JSON.stringify(toTabSteps(readEntryTabs(entry))) !== RETAINED_TAB_STEPS ||
-      findTabProvenanceProblems(entry).length > 0
+      !returnsAfterClosingTab(entry)
     ) {
       throw new Error(
         `[e2e:advanced] failure-burst entry should keep three WebM parts with their tabs, got ${JSON.stringify(entry.capture)}`,

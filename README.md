@@ -186,16 +186,25 @@ const [outputDir = 'videos', minimumEntries = '1'] = process.argv.slice(2)
 const intendedSkips = new Set(['filtered', 'not-a-retry-attempt'])
 const problems = []
 
-const hasContent = (file) => {
-  const stats = statSync(path.join(outputDir, file), { throwIfNoEntry: false })
-  return stats !== undefined && stats.size > 0
+const findFileProblem = (file, size) => {
+  try {
+    const stats = statSync(path.join(outputDir, file), { throwIfNoEntry: false })
+    if (!stats?.isFile() || stats.size === 0) {
+      return `${file} is missing, empty or not a file`
+    }
+    if (stats.size !== size) {
+      return `${file} has ${stats.size} bytes, but the manifest lists ${size}`
+    }
+  } catch (error) {
+    return `${file} cannot be checked: ${error.message}`
+  }
 }
 
 const checkEntry = ({ attempt, capture, processing, spec, test }) => {
   const report = (problem) => {
     problems.push(`${test?.name ?? spec} (attempt ${attempt}): ${problem}`)
   }
-  const { decision, final, reason, segments } = capture
+  const { decision, final, reason = 'no reason', segments } = capture
   if (decision === 'failed') {
     report(`capture failed: ${reason}`)
   }
@@ -207,13 +216,26 @@ const checkEntry = ({ attempt, capture, processing, spec, test }) => {
   if (['failed', 'pending'].includes(processing.outcome)) {
     report(`processing ${processing.outcome}: ${processing.reason ?? 'no reason'}`)
   }
-  const files = [...segments, ...(final ? [final] : [])].map((file) => file.path)
-  if (decision === 'recorded' && files.length === 0) {
+  // A video in one piece is listed both as a segment and as the final file.
+  const files = new Map(
+    [...segments, ...(final ? [final] : [])].map((file) => [file.path, file.size]),
+  )
+  if (decision === 'recorded' && files.size === 0) {
     report('no video is listed')
   }
-  for (const file of files.filter((name) => !hasContent(name))) {
-    report(`${file} is missing or empty`)
+  for (const [file, size] of files) {
+    const problem = findFileProblem(file, size)
+    if (problem) {
+      report(problem)
+    }
   }
+}
+
+const minimum = Number(minimumEntries)
+if (!Number.isSafeInteger(minimum) || minimum < 1) {
+  problems.push(
+    `usage: node verify-recordings.mjs [outputDir] [minimumEntries], where minimumEntries is a whole number from 1, not "${minimumEntries}"`,
+  )
 }
 
 let manifest
@@ -228,8 +250,8 @@ if (problems.length === 0) {
     problems.push(`expected one run, found ${manifest.runs.length}`)
   }
   const entries = manifest.runs.flatMap((run) => run.entries)
-  if (entries.length < Number(minimumEntries)) {
-    problems.push(`expected ${minimumEntries} entries, found ${entries.length}`)
+  if (entries.length < minimum) {
+    problems.push(`expected ${minimum} entries, found ${entries.length}`)
   }
   if (manifest.runs.some((run) => run.diagnostics?.length > 0)) {
     problems.push('some manifest entries were lost')
@@ -247,9 +269,10 @@ recordings are checked either way:
 
 ```yaml
 - name: Run tests
+  id: tests
   run: npx wdio run wdio.conf.ts
 - name: Check recordings
-  if: ${{ !cancelled() }}
+  if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
   run: node verify-recordings.mjs videos 12
 ```
 
@@ -265,12 +288,15 @@ exit $(( tests != 0 ? tests : recordings ))
   earlier runs, and an old one would otherwise stand in for a run that recorded
   nothing. To share a directory, select your run by its `id` instead of
   requiring exactly one.
-- **The second argument is the fewest entries you expect.** There is one per
-  test attempt, or per recording with `scope: 'spec'`. Workers that never start
+- **The second argument is the fewest entries you expect**, 1 if you leave it
+  out. An empty or invalid value fails the check. There is one entry per test
+  attempt, or per recording with `scope: 'spec'`. Workers that never start
   the service, such as those on non-Chromium browsers, write none, so only this
   number shows that they are missing.
 - **Discarded recordings and the two listed skips pass.** Any other skip, such
   as a browser without a CDP endpoint, is a problem.
+- **Files are compared by size, not decoded.** That finds a missing or
+  shortened video, not one with damaged contents.
 - **It does not see reporter or Allure errors.** A failed HTML report or
   attachment is only logged. Check that `video-report.html` exists if you
   depend on it.

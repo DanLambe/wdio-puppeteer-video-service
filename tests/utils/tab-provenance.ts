@@ -37,6 +37,30 @@ export const toTabSteps = (
   tabs.map((tab) => (tab ? [tab.ordinal, tab.reason] : undefined))
 
 /**
+ * Whether a recording holds three parts: the first tab, a second one the test
+ * switched to, and the first again after `browser.closeWindow()` and an
+ * immediate `switchToWindow()`. The browser reports the close and WebdriverIO
+ * the switch on separate connections, so whichever arrives first gives the
+ * last part its reason.
+ */
+export const returnsAfterClosingTab = (entry: ManifestEntryV1): boolean => {
+  const steps = JSON.stringify(toTabSteps(readEntryTabs(entry)))
+  const returnReasons: ManifestTabReason[] = ['tab-closed', 'switch-to-window']
+  return (
+    findTabProvenanceProblems(entry).length === 0 &&
+    returnReasons.some(
+      (reason) =>
+        steps ===
+        JSON.stringify([
+          [1, 'start'],
+          [2, 'switch-to-window'],
+          [1, reason],
+        ]),
+    )
+  )
+}
+
+/**
  * Checks what holds for every new recording: each part file names its tab,
  * each merged or final file lists the tabs it holds, and ordinals and tab
  * identities match one to one. Returns the problems found.
