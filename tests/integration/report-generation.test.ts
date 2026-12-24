@@ -547,7 +547,8 @@ describe('report generation from persisted artifacts', () => {
     await expect(
       generateVideoReportForRun({ outputDir, runId, manifest }),
     ).rejects.toBe(denied)
-    expect(open.mock.calls[0]?.[0]).toBe(source)
+    // The reader resolves the output root, including Windows short temp paths.
+    expect(open.mock.calls[0]?.[0]).toBe(await fs.realpath(source))
     expect(await fs.readFile(reportPath, 'utf8')).toBe('previous report')
     expect(JSON.parse(await fs.readFile(source, 'utf8'))).toEqual(value)
     const result = await generateVideoReportForRun({
