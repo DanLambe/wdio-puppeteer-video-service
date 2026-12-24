@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.0.0-rc.3
+
+### Patch Changes
+
+- 76e6821: Harden capture lifecycle ownership, disconnection handling, and multi-segment merges:
+
+  - **Unexpected tab close and CDP/browser disconnect recovery:** When a recorded popup closes itself outside explicit close commands, capture ends at the exact close timestamp without post-close padding, evicts the closed context from tab tracking, and resumes on a verified surviving tab (or marks the recording `capture-incomplete` when no surviving tab can be verified). When Puppeteer disconnects unexpectedly, capture stops immediately at loss time, preserves captured footage, invalidates the dead connection for subsequent tests, and reports `capture-incomplete` rather than stretching the held frame into a seemingly healthy recording. When a CDP session detaches unexpectedly on an open tab, capture stops immediately at loss time, preserves captured footage, and reports `capture-incomplete` while keeping a still-connected browser intact for subsequent captures. Targeted close-intent tracking preserves explicit `browsingContextClose` and `closeWindow` commands without letting unrelated closes mask another tab's loss, and delayed context reads invalidated by eviction or reset are discarded before mutating tab selection.
+  - **Owned segment tracking and complete merges:** Segment merging and tab metadata now track owned segment parts and their actual published paths directly instead of matching filename prefixes. Collision-renamed segments (such as `_run2_part2.webm`) stay included in part order across both `after-test` and `after-worker` merges and tab provenance. Service-controlled concat runs with `-v error -xerror` and full error-stream checking, and both immediate and deferred merges reject empty, missing, or unreadable inputs before publishing. If a part is missing, empty, unreadable, or concat fails, publication and deletion are suppressed, surviving inputs remain intact, nonexistent or empty paths are excluded from manifest outputs, and the manifest reports a failed merge operation. Interrupted finalizations (such as session reloads) apply the same missing-parts check while keeping media unmerged. Segment-started state is also tracked independently of optional tab handles.
+  - **Deferred promotion startup ownership and generation guards:** Spool-to-live promotion now waits until screencast startup commits, so a failed startup never reserves an output file or spawns an encoder while retaining first-byte budget and low-space checks. Stale queued BiDi and Classic window-change tasks are dropped across recording resets and new starts, per-recording capture failures clear on new recordings, and a failed `onReload` teardown still rebinds the reloaded session and restores worker state while surfacing the error.
+  - **Post-processing cleanup:** Missing deferred transcode inputs no longer emit phantom zero-byte `capture.final` artifacts, and aborting a recorder while waiting on a cancelled promotion skips closing its sink.
+
+- 76e6821: Document how to fail a CI job when a recording is missing or incomplete. WebdriverIO logs errors from service hooks without changing its exit code, so `failurePolicy: 'error'` alone does not fail a passing run; the README now has a script that checks `manifest.json`.
+- 76e6821: Follow root and held-tab refreshes in WebDriver BiDi sessions. Preserve the
+  surviving window when a held tab closes and keep recording through attempts
+  to switch to a tab Puppeteer has already seen close. When a CDP target ID
+  does not match, verify the resolved BiDi context before recording it.
+
+  Recognize W3C `alwaysMatch` capabilities when selecting recording workers,
+  identifying browsers in reports and checking for unsupported parallel mode.
+
+- 76e6821: Protect concurrent workers from stale lock recovery races. The launcher rechecks ownership before publishing a manifest and keeps the previous manifest and pending journals if it loses the lock. Service-owned directories and files now reject unsafe links during recovery. Windows publication retries brief sharing violations without overwriting existing files.
+
+  Detect FFmpeg decoding errors even when the encoder or validator exits successfully. Deferred encoding can retry a temporary spawn failure without disabling later recordings. Cancellation releases drain listeners and preserves files that FFmpeg may still have open. See the troubleshooting guide for manual recovery.
+
+- 76e6821: Restore recording and report publication through configured symlinks and Windows junctions. Recover abandoned manifest locks after launcher PID reuse and distinguish known loader warnings from FFmpeg errors.
+
+  Report failed Classic tab restarts as incomplete captures. Keep a complete surviving recording marked `recorded` when only the merge or transcode fails, with `processing.outcome` set to `failed` for either timing.
+
+  Show failed Mocha teardown hooks in the HTML report and remove terminal formatting from errors and search text.
+
+- 76e6821: Honor Cucumber tag and feature filters and separate spec recordings at excluded tests and first attempts in retry-only mode. Keep results and report videos linked to the right execution across skips, retries and reloads. Report actual media processing, validate manifest updates before publication, and limit report playback to media inside the output directory.
+- 76e6821: Reject contradictory WebM and MP4 settings, crops outside an explicit viewport, blank reporter output directories and segment filename limits below 30. See the migration guide for compatible options.
+
+  The reporter and service now trim the same surrounding whitespace from `outputDir`. The service checks directory names against platform length limits before recording. Windows filenames leave room for temporary files and nested spools. Long titles correctly fall back to session names when configured.
+
+  TypeScript accepts readonly filter and FFmpeg argument lists, catches misspelled reporter options and exposes only the three WebdriverIO constructor arguments on the worker and launcher.
+
 ## 2.0.0-rc.2
 
 ### Major Changes
