@@ -1197,9 +1197,12 @@ describe('skipped entities written whole', () => {
     })
 
     const ids = await Promise.all(
-      ['first', 'second'].map((title) =>
+      [
+        { title: 'first', parent: 'inner' },
+        { title: 'second', parent: 'inner', fullTitle: 'outer.inner.second' },
+      ].map((test) =>
         recorder.recordSkippedEntity(
-          { scope: 'test', specPaths: ['parallel.ts'], test: { title } },
+          { scope: 'test', specPaths: ['parallel.ts'], test },
           { reason: 'parallel-mode', result: 'unknown' },
         ),
       ),
@@ -1209,6 +1212,10 @@ describe('skipped entities written whole', () => {
     expect(recorder.currentEntryId).toBe(current)
     const entries = firstRun(await aggregateManifestRun(context, 0)).entries
     const skipped = entries.filter((entry) => ids.includes(entry.id))
+    expect(skipped.map((entry) => entry.test?.fullName)).toEqual([
+      undefined,
+      'outer.inner.second',
+    ])
     expect(
       skipped.map((entry) => [
         entry.test?.name,

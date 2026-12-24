@@ -166,7 +166,7 @@ export class ManifestWorkerRecorder {
       return this.current.id
     }
 
-    const draft = this.createDraft(input)
+    const draft = this.createDraft(input, 'serial')
     this.current = draft
     noteManifestEntry(this.context.runId, this.cid, draft.id)
     const interruptionCheckpoint = await this.buildEntry(
@@ -199,7 +199,7 @@ export class ManifestWorkerRecorder {
     // Overlapping parallel tests have no serial worker association.
     noteManifestEntry(this.context.runId, this.cid, undefined)
     const entry = await this.buildEntry(
-      this.createDraft(input),
+      this.createDraft(input, 'parallel'),
       {
         decision: 'skipped',
         result: options.result,
@@ -213,7 +213,10 @@ export class ManifestWorkerRecorder {
     return entry.id
   }
 
-  private createDraft(input: ManifestEntityInput): ManifestEntryDraft {
+  private createDraft(
+    input: ManifestEntityInput,
+    execution: 'serial' | 'parallel',
+  ): ManifestEntryDraft {
     const spec = normalizeManifestPath(
       resolveEntitySpecPath(input),
       process.cwd(),
@@ -223,7 +226,10 @@ export class ManifestWorkerRecorder {
       input.test?.fullTitle?.trim() ||
       input.test?.fullName?.trim() ||
       'unknown test'
-    const parent = input.test?.parent
+    // In parallel Mocha hooks the parent is only the nearest suite. It
+    // cannot reconstruct WDIO's dotted suite path. Keep explicit full names
+    // and let the reporter match a short title only when it is unique.
+    const parent = execution === 'serial' ? input.test?.parent : undefined
     const fullName =
       input.test?.fullTitle?.trim() ||
       input.test?.fullName?.trim() ||
