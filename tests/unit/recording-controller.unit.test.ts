@@ -656,7 +656,11 @@ describe('RecordingController', () => {
 
       await expect(
         harness.controller.finalizeMedia(false, true),
-      ).resolves.toEqual({ deferred: false, paths: [outputPath] })
+      ).resolves.toEqual({
+        deferred: false,
+        processingOperation: 'transcode',
+        paths: [outputPath],
+      })
 
       expect(harness.transcode).toHaveBeenCalledOnce()
     })
@@ -684,7 +688,11 @@ describe('RecordingController', () => {
 
       await expect(
         harness.controller.finalizeMedia(false, true),
-      ).resolves.toEqual({ deferred: false, paths: [outputPath] })
+      ).resolves.toEqual({
+        deferred: false,
+        processingOperation: 'transcode',
+        paths: [outputPath],
+      })
       expect(harness.transcode).toHaveBeenCalledOnce()
     })
   })
@@ -876,6 +884,7 @@ describe('RecordingController', () => {
       async (activeSegment) => {
         expect(activeSegment).toBe(segment)
         order.push('finalize')
+        return undefined
       },
     )
 

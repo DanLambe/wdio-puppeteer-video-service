@@ -35,6 +35,7 @@ export const persistManifestRun = async (
   context: ManifestRunContext,
   run: ManifestRunV1,
   generatedAt: string,
+  onCleanupError?: (error: unknown) => void,
 ): Promise<VideoManifestV1> => {
   await checkManifestDirectories(context)
   const lease = await acquireManifestLock(context.outputDir)
@@ -49,6 +50,12 @@ export const persistManifestRun = async (
         ...existing.runs.filter((existingRun) => existingRun.id !== run.id),
         run,
       ],
+    }
+    const validation = validateVideoManifest(manifest)
+    if (!validation.valid) {
+      throw new Error(
+        `Refusing to publish invalid manifest.json: ${validation.errors.join('; ')}`,
+      )
     }
     temporaryPath = path.join(
       context.outputDir,
@@ -67,7 +74,16 @@ export const persistManifestRun = async (
     }
     await fs.rename(temporaryPath, manifestPath)
     temporaryPath = undefined
-    await cleanupManifestRun(context)
+    try {
+      await cleanupManifestRun(context)
+    } catch (error) {
+      if (!onCleanupError) {
+        throw new Error('Published manifest.json but journal cleanup failed.', {
+          cause: error,
+        })
+      }
+      onCleanupError(error)
+    }
     return manifest
   } finally {
     if (temporaryPath) {

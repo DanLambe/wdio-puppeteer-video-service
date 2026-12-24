@@ -371,6 +371,7 @@ describe('Segment life cycle', () => {
     )
     expect(finalized).toEqual({
       deferred: false,
+      processingOperation: 'merge',
       paths: [mergedPath],
       tabs: new Map([
         [1, { contextId: 'tab-a', ordinal: 1, reason: 'start' }],
@@ -668,6 +669,7 @@ describe('Segment processing failure at the end of a kept recording', () => {
         decision: 'failed',
         paths: files,
         processingOutcome: 'failed',
+        processingOperation: 'transcode',
         reason: (error as Error).message,
         result: 'failed',
         tabs: THREE_TABS,
@@ -750,7 +752,7 @@ describe('Segment processing failure at the end of a kept recording', () => {
     expect(reporting.attach).toHaveBeenCalledExactlyOnceWith(files, false)
   })
 
-  it('keeps the existing warn-policy report when a transcode reports failure', async () => {
+  it('records warn-only transcode failure and attaches every surviving part', async () => {
     const harness = createHarness({ processing: MP4 })
     failTranscodeOf(harness, 2, 'returns')
     const reporting = createReportingCoordinator(harness)
@@ -765,9 +767,10 @@ describe('Segment processing failure at the end of a kept recording', () => {
 
     expect(reporting.completeCurrent).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
-        decision: 'recorded',
+        decision: 'failed',
         paths: files,
-        processingOutcome: 'completed',
+        processingOutcome: 'failed',
+        processingOperation: 'transcode',
         tabs: THREE_TABS,
       }),
     )

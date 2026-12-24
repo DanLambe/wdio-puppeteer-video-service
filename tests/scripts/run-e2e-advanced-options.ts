@@ -345,7 +345,7 @@ const assertSessionReloadSpecEntries = async (
   )
   assert.ok(skipped)
   assert.match(skipped, /data-status="(?:skipped|pending)"/u)
-  assert.match(skipped, /No spec recording was active/u)
+  assert.match(skipped, /No recording hook ran for this outcome/u)
   assert.doesNotMatch(skipped, /<video|<source/u)
   assert.equal(new Set(listed).size, 2)
   const passthrough = resolveTimestampPassthroughArgs(
@@ -536,6 +536,16 @@ const runMode = async (
   )
   await assertSpoolDirectoryRemoved(resultsDir)
 
+  if (isTagFilterMode && environment.ffmpegDetection.available) {
+    await assertAllureVideoAttachments({
+      resultsDir,
+      expectedTitles:
+        mode === 'include-tag'
+          ? ['cucumber style should keep scenario name in video filename']
+          : [],
+      runLabel: `advanced-${mode}-allure`,
+    })
+  }
   if (mode === 'retention') {
     await assertRetentionEntries(resultsDir)
   }

@@ -50,6 +50,7 @@ class FakeManifest implements RecordingManifestPort {
   readonly events: string[]
   readonly completed: unknown[] = []
   readonly attempts: number[] = []
+  readonly results: [string, string][] = []
   failRecordResult: Error | undefined
 
   constructor(events: string[]) {
@@ -62,7 +63,7 @@ class FakeManifest implements RecordingManifestPort {
   }): Promise<string> {
     this.events.push(`manifest:begin:${input.scope}`)
     this.attempts.push(input.attempt ?? 1)
-    this.currentEntryId ??= 'entry-1'
+    this.currentEntryId ??= `entry-${(this.completed.length + 1).toString()}`
     return this.currentEntryId
   }
 
@@ -74,7 +75,8 @@ class FakeManifest implements RecordingManifestPort {
     return completedId
   }
 
-  async recordResult(result: string): Promise<void> {
+  async recordResult(result: string, entryId: string): Promise<void> {
+    this.results.push([entryId, result])
     this.events.push(`manifest:result:${result}`)
     if (this.failRecordResult) {
       throw this.failRecordResult
@@ -463,22 +465,91 @@ describe('worker recording coordinator', () => {
     ).toEqual(['media:finalize:false:true'])
   })
 
-  it('leaves an active spec manifest open when a later entity is filtered', async () => {
+  it('isolates an excluded failure between independent eligible spans', async () => {
     const harness = createHarness({
       recording: {
         scope: 'spec',
+        retain: 'failures',
         filters: { excludeTags: ['@skip-video'] },
       },
     })
 
     await harness.coordinator.beginEntity(createEntity('recorded test'))
+    await harness.coordinator.endEntity({
+      manifestResult: 'passed',
+      passed: true,
+    })
     await harness.coordinator.beginEntity(
       createEntity('filtered test', {}, { tags: ['@skip-video'] }),
     )
 
-    expect(harness.starts).toHaveLength(1)
-    expect(harness.manifest.completed).toHaveLength(0)
+    await harness.coordinator.endEntity({
+      manifestResult: 'failed',
+      passed: false,
+    })
+    await harness.coordinator.beginEntity(createEntity('next test'))
+    await harness.coordinator.endEntity({
+      manifestResult: 'failed',
+      passed: false,
+    })
+    await harness.coordinator.finalizeSpecRecording()
+    expect(harness.starts).toHaveLength(2)
+    expect(harness.manifest.completed).toMatchObject([
+      { decision: 'discarded' },
+      { decision: 'skipped', reason: 'filtered' },
+      { decision: 'recorded' },
+    ])
+    expect(
+      harness.events.filter((event) => event.startsWith('media:finalize')),
+    ).toEqual(['media:finalize:true:false', 'media:finalize:false:true'])
   })
+
+  it.each(['test', 'spec'] as const)(
+    'routes %s results without a reporter across reload, a gap and a retry',
+    async (scope) => {
+      const { coordinator, manifest, starts } = createHarness({
+        recording: { scope, attempts: 'retries', retain: 'retries' },
+      })
+      const run = async (id: string, passed: boolean, reload = false) => {
+        await coordinator.beginEntity(createScenarioEntity(id))
+        if (reload) {
+          await coordinator.finalizeInterruptedRecording()
+        }
+        await coordinator.endEntity({
+          passed,
+          manifestResult: passed ? 'passed' : 'failed',
+        })
+      }
+      await run('one', false)
+      await run('one', true, true)
+      await run('two', false)
+      await run('two', true)
+      await run('three', false)
+      await run('three', true)
+      if (scope === 'spec') {
+        await coordinator.finalizeSpecRecording()
+      }
+      await coordinator.endEntity({ passed: false, manifestResult: 'failed' })
+      expect(starts.map((start) => start.retryCount)).toEqual([1, 1, 1])
+      expect(manifest.attempts).toEqual([1, 2, 1, 2, 1, 2])
+      expect(manifest.results).toEqual([
+        ['entry-1', 'failed'],
+        ['entry-2', 'passed'],
+        ['entry-3', 'failed'],
+        ['entry-4', 'passed'],
+        ['entry-5', 'failed'],
+        ['entry-6', 'passed'],
+      ])
+      expect(manifest.completed).toMatchObject([
+        { decision: 'skipped' },
+        { decision: 'recorded' },
+        { decision: 'skipped' },
+        { decision: 'recorded' },
+        { decision: 'skipped' },
+        { decision: 'recorded' },
+      ])
+    },
+  )
 
   it('treats finalization without an active recording as a no-op', async () => {
     const harness = createHarness({ recording: { scope: 'spec' } })

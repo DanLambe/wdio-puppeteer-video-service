@@ -80,7 +80,7 @@ describe('manifest journal writer', () => {
     await fs.mkdir(journalPath, { recursive: true })
     const { onError, writer } = createWriter(journalPath)
 
-    await writer.append(entryEvent('one'))
+    await Promise.all([writer.append(entryEvent('one')), writer.flush()])
 
     expect(onError).toHaveBeenCalledOnce()
     expect(onError.mock.calls[0]?.[0]).toBe('write the worker manifest journal')

@@ -94,7 +94,7 @@ export class ManifestMatcher {
   /** Group keys by their form with the spec path's case ignored. */
   private readonly groupSpellings = new Map<string, string[]>()
   private readonly scenarios = new Map<string, ManifestEntryV1>()
-  private readonly specEntries = new Map<string, ManifestEntryV1>()
+  private readonly byId = new Map<string, ManifestEntryV1>()
   private readonly groupedSpecs = new Map<
     ReporterTestOutcome,
     ReadonlySet<string>
@@ -107,9 +107,9 @@ export class ManifestMatcher {
     this.indexGroupedSpecs(fragments)
     for (const entry of entries) {
       const group = this.getOrCreateGroup(entry)
+      this.byId.set(entry.id, entry)
       if (entry.scope === 'spec') {
         group.specs.push(entry)
-        this.specEntries.set(entry.id, entry)
       } else if (entry.test) {
         indexTest(group, entry, entry.test)
       }
@@ -124,7 +124,7 @@ export class ManifestMatcher {
       }
       const paths = new Set(fragment.specs.map(foldSpecPath))
       for (const outcome of fragment.outcomes) {
-        if (outcome.specEntryId) {
+        if (outcome.manifestEntryId || outcome.specEntryId) {
           this.groupedSpecs.set(outcome, paths)
         }
       }
@@ -162,10 +162,17 @@ export class ManifestMatcher {
    * spelling's.
    */
   matchAll(outcomes: readonly ReporterTestOutcome[]): OutcomeMatch[] {
-    let matches: OutcomeMatch[] = outcomes.map((outcome) => ({
-      outcome,
-      match: { kind: 'missing' },
-    }))
+    // Reserve explicit test bindings before a legacy title can claim them.
+    let matches: OutcomeMatch[] = outcomes.map((outcome) => {
+      const id =
+        outcome.manifestEntryId !== undefined
+          ? outcome.manifestEntryId
+          : outcome.specEntryId
+      return {
+        outcome,
+        match: id ? this.matchBoundEntry(outcome, id) : { kind: 'missing' },
+      }
+    })
     for (const pass of PASSES) {
       matches = matches.map(({ outcome, match }) => ({
         outcome,
@@ -176,12 +183,16 @@ export class ManifestMatcher {
     return matches
   }
 
-  private matchSpecEntry(
+  private matchBoundEntry(
     outcome: ReporterTestOutcome,
     id: string,
   ): ManifestMatch {
-    const entry = this.specEntries.get(id)
-    if (entry?.runId !== outcome.runId || entry.cid !== outcome.cid) {
+    const entry = this.byId.get(id)
+    if (
+      entry?.runId !== outcome.runId ||
+      entry.cid !== outcome.cid ||
+      (outcome.manifestEntryId === undefined && entry.scope !== 'spec')
+    ) {
       return { kind: 'missing' }
     }
     const recorded = specPath(entry.spec)
@@ -200,7 +211,8 @@ export class ManifestMatcher {
         return { kind: 'missing' }
       }
     } else if (recorded !== reported) {
-      const paths = this.groupedSpecs.get(outcome)
+      const paths =
+        entry.scope === 'spec' ? this.groupedSpecs.get(outcome) : undefined
       if (
         !paths?.has(recorded.toLowerCase()) ||
         !paths.has(reported.toLowerCase())
@@ -208,15 +220,16 @@ export class ManifestMatcher {
         return { kind: 'missing' }
       }
     }
-    this.matchedEntries.add(entry.id)
+    this.claim(this.getOrCreateGroup(entry), entry)
     return { kind: 'matched', entry }
   }
 
   private match(outcome: ReporterTestOutcome, pass: Pass): ManifestMatch {
-    if (outcome.specEntryId !== undefined) {
-      return outcome.specEntryId === null
-        ? { kind: 'missing' }
-        : this.matchSpecEntry(outcome, outcome.specEntryId)
+    if (
+      outcome.manifestEntryId !== undefined ||
+      outcome.specEntryId !== undefined
+    ) {
+      return { kind: 'missing' }
     }
     const group = this.findGroup(outcome)
     if (group === 'ambiguous') {
@@ -248,20 +261,26 @@ export class ManifestMatcher {
         ? this.findFallback(group, identity)
         : this.findFullName(group, identity, pass)
     if (result.kind === 'matched') {
+      if (incompatibleSkip(outcome, result.entry)) {
+        return { kind: 'missing' }
+      }
       this.claim(group, result.entry)
       if (scenarioKey) {
         this.scenarios.set(scenarioKey, result.entry)
       }
     }
     if (pass === 'fallback' && result.kind === 'missing') {
-      return this.matchLegacySpec(group)
+      return this.matchLegacySpec(group, outcome)
     }
     return result
   }
 
-  private matchLegacySpec(group: EntryGroup): ManifestMatch {
+  private matchLegacySpec(
+    group: EntryGroup,
+    outcome: ReporterTestOutcome,
+  ): ManifestMatch {
     const [spec, other] = group.specs
-    if (!spec) {
+    if (!spec || incompatibleSkip(outcome, spec)) {
       return { kind: 'missing' }
     }
     if (other) {
@@ -313,10 +332,11 @@ export class ManifestMatcher {
     }
     const queue = group.fullNames.get(fullName)
     while (queue && queue.next < queue.entries.length) {
-      const entry = queue.entries[queue.next++]
+      const entry = queue.entries[queue.next]
       if (entry && !this.matchedEntries.has(entry.id)) {
         return { kind: 'matched', entry }
       }
+      queue.next++
     }
     return { kind: 'missing' }
   }
@@ -358,6 +378,22 @@ export class ManifestMatcher {
     group.aliases.claim(entry)
     group.withoutFullerIdentity.claim(entry)
   }
+}
+
+// The execution result takes precedence over the capture decision. A test
+// can pass or fail even when its video was filtered out or discarded.
+const incompatibleSkip = (
+  outcome: ReporterTestOutcome,
+  entry: ManifestEntryV1,
+): boolean => {
+  if (outcome.status !== 'skipped' && outcome.status !== 'pending') {
+    return false
+  }
+  // Parallel workers can report skipped captures without a test result.
+  if (entry.result === 'unknown') {
+    return entry.capture.decision !== 'skipped'
+  }
+  return entry.result !== 'skipped'
 }
 
 const indexTest = (

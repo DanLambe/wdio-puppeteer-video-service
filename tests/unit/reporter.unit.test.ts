@@ -494,6 +494,73 @@ describe('WdioPuppeteerVideoReporter', () => {
     },
   )
 
+  it.each(['test', 'spec'] as const)(
+    'associates a %s execution once in either completion order',
+    async (scope) => {
+      const outputDir = await createTempDir()
+      const context = await createManifestRunContext(outputDir)
+      const config = {}
+      assignManifestRunContext(config, context)
+      const cid = '0-0'
+      const specs = ['example.ts']
+      const runner = {
+        cid,
+        config,
+        specs,
+        capabilities: { browserName: 'chrome' },
+        start: new Date(),
+      } as unknown as RunnerStats
+      const reporter = new WdioPuppeteerVideoReporter({ outputDir })
+      reporter.onRunnerStart(runner)
+      const recorder = new ManifestWorkerRecorder({
+        context,
+        cid,
+        framework: 'mocha',
+      })
+      const skip = (uid: string) =>
+        reporter.onTestPending({
+          uid,
+          title: 'click',
+          state: 'pending',
+          duration: 0,
+        } as TestStats)
+      skip('before')
+      const first = await recorder.beginEntity({ scope, specPaths: specs })
+      const failure = {
+        uid: 'real',
+        title: 'click',
+        state: 'failed',
+        duration: 1,
+      } as TestStats
+      reporter.onTestRetry(failure)
+      await recorder.completeCurrent({ decision: 'recorded', result: 'failed' })
+      reporter.onTestEnd(failure)
+      skip('between')
+      const next = await recorder.beginEntity({
+        scope,
+        specPaths: specs,
+        attempt: 2,
+      })
+      await recorder.completeCurrent({ decision: 'recorded', result: 'passed' })
+      reporter.onTestEnd(undefined)
+      reporter.onTestEnd({
+        ...failure,
+        state: 'passed',
+        retries: 1,
+      } as TestStats)
+      skip('after')
+      reporter.onRunnerEnd(runner)
+      await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
+      const { fragments } = await readReporterFragments(
+        outputDir,
+        context.runId,
+      )
+      expect(
+        fragments[0]?.outcomes.map((item) => item.manifestEntryId),
+      ).toEqual([null, first, null, next, null])
+    },
+  )
+
   it.each(['onSuiteEnd', 'onSuiteRetry'] as const)(
     'keeps a closed recording through every step until %s',
     async (event) => {
@@ -553,7 +620,7 @@ describe('WdioPuppeteerVideoReporter', () => {
         context.runId,
       )
       expect(
-        fragments[0]?.outcomes.map((outcome) => outcome.specEntryId),
+        fragments[0]?.outcomes.map((outcome) => outcome.manifestEntryId),
       ).toEqual([id, id, id, null])
     },
   )

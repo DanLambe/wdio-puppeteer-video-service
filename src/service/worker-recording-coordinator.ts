@@ -35,7 +35,7 @@ export interface RecordingManifestPort {
   completeCurrent(
     options: CompleteManifestEntryOptions,
   ): Promise<string | undefined>
-  recordResult(result: ManifestResult): Promise<void>
+  recordResult(result: ManifestResult, entryId: string): Promise<void>
   recordSkippedEntity(
     input: ManifestEntityInput,
     options: { readonly reason: string; readonly result: ManifestResult },
@@ -53,6 +53,8 @@ export interface RecordingMediaFinalization {
   /** Why a stopped segment is incomplete; its entry is recorded as failed. */
   readonly captureFailure?: string
   readonly deferred: boolean
+  /** Actual top-level operation completed or queued for these parts. */
+  readonly processingOperation?: 'transcode' | 'merge'
   readonly paths: readonly string[]
   /**
    * Why processing the kept segments failed. The paths are then the files on
@@ -60,7 +62,7 @@ export interface RecordingMediaFinalization {
    */
   readonly processingFailure?: {
     readonly error: unknown
-    readonly operation?: 'merge' | 'transcode'
+    readonly operation?: 'capture' | 'merge' | 'transcode'
     readonly warnOnly?: boolean
   }
   /** Tabs of the retained segments, keyed by part number. */
@@ -146,6 +148,14 @@ export class WorkerRecordingCoordinator
   private readonly patternRegexCache = new Map<string, RegExp>()
   private activeRecordingRetryCount = 0
   private specFileRetryAttempt = 0
+  // The recording can end on reload before the framework delivers its result.
+  private execution:
+    | {
+        readonly entryId: string | undefined
+        readonly scope: ManifestEntityInput['scope']
+        readonly spanEntryId: string | undefined
+      }
+    | undefined
   private specHadFailure = false
   private specPaths: readonly string[] = Object.freeze([])
   private parallelSpecRecorded = false
@@ -249,45 +259,93 @@ export class WorkerRecordingCoordinator
   }
 
   private async beginSerializedEntity(entity: RecordingEntity): Promise<void> {
-    const manifestEntryAlreadyActive =
-      this.isSpecScope && !!this.manifest?.currentEntryId
+    this.execution = undefined
     const retryContext = this.resolveAttempt(entity)
-    await this.manifest?.beginEntity({
-      test: entity.manifestTest,
-      scope: this.options.recording.scope,
-      specPaths: [...this.specPaths],
-      attempt: retryContext.effectiveRetryCount + 1,
-    })
-
+    const scope = this.options.recording.scope
     const eligibility = evaluateRecordingEligibility(
       entity,
       this.actions.getAvailability(),
       this.options.recording.filters,
       this.patternRegexCache,
     )
-    if (!eligibility.eligible) {
-      await this.completeSkippedEntity(
-        entity,
-        eligibility.reason,
-        manifestEntryAlreadyActive,
+    const decision = eligibility.eligible
+      ? decideRecordingStart({
+          attempts: this.options.recording.attempts,
+          entity,
+          retryContext,
+          scope,
+          specPaths: this.specPaths,
+          specRecordingActive: this.actions.isRecordingActive(),
+        })
+      : { action: 'skip' as const, reason: eligibility.reason }
+    if (eligibility.eligible) {
+      this.logRetryDecision(entity.label, retryContext, decision.action)
+    }
+
+    const input = {
+      test: entity.manifestTest,
+      scope,
+      specPaths: [...this.specPaths],
+      attempt: retryContext.effectiveRetryCount + 1,
+    }
+    if (decision.action === 'skip') {
+      if (decision.reason === 'not-a-retry-attempt') {
+        this.logRetrySkip(entity.label, retryContext)
+      }
+      // Finish retention and Allure for the old span before opening a gap.
+      // Even a failed finalization must leave the excluded result isolated.
+      try {
+        if (this.isSpecScope) {
+          await this.finalizeSpecRecording()
+        }
+      } finally {
+        const entryId = await this.manifest?.beginEntity(input)
+        this.execution = { entryId, scope, spanEntryId: undefined }
+        await this.manifest?.completeCurrent({
+          decision: 'skipped',
+          result: entity.manifestResultWhenSkipped,
+          reason: decision.reason,
+          processingOutcome: 'skipped',
+        })
+      }
+      return
+    }
+    const entryId = await this.manifest?.beginEntity(input)
+    this.execution = {
+      entryId,
+      scope,
+      spanEntryId: this.isSpecScope ? entryId : undefined,
+    }
+    if (decision.action === 'continue-spec') {
+      this.activeRecordingRetryCount = Math.max(
+        this.activeRecordingRetryCount,
+        retryContext.effectiveRetryCount,
       )
       return
     }
     await this.startEligibleEntity(
-      entity,
-      manifestEntryAlreadyActive,
-      retryContext,
+      decision.metadata,
+      retryContext.effectiveRetryCount,
     )
   }
 
   private async endSerializedEntity(
     outcome: RecordingEntityOutcome,
   ): Promise<void> {
+    const execution = this.execution
+    this.execution = undefined
+    // A missing begin hook must never route a result to a previous entry.
+    // Still clean up any live test recording if setup ended early.
     // WDIO reports passed=false for runtime skips; they are not test failures.
     const nonFailing = outcome.passed || outcome.manifestResult === 'skipped'
     let manifestFailure: { readonly error: unknown } | undefined
     try {
-      await this.manifest?.recordResult(outcome.manifestResult)
+      if (execution?.entryId) {
+        await this.manifest?.recordResult(
+          outcome.manifestResult,
+          execution.entryId,
+        )
+      }
     } catch (error) {
       manifestFailure = { error }
     }
@@ -295,7 +353,12 @@ export class WorkerRecordingCoordinator
     if (this.isSpecScope) {
       // A failure counts toward the spec recording it happened in; one that
       // arrives after a reload ended that recording belongs to no other.
-      if (!nonFailing && this.actions.isRecordingActive()) {
+      if (
+        execution?.scope === 'spec' &&
+        !nonFailing &&
+        this.actions.isRecordingActive() &&
+        execution.spanEntryId === this.manifest?.currentEntryId
+      ) {
         this.specHadFailure = true
       }
     } else {
@@ -312,6 +375,7 @@ export class WorkerRecordingCoordinator
   }
 
   private resetEntityState(): void {
+    this.execution = undefined
     this.parallelSpecRecorded = false
     this.activeRecordingRetryCount = 0
     this.entityAttemptCount.clear()
@@ -328,49 +392,18 @@ export class WorkerRecordingCoordinator
   }
 
   private async startEligibleEntity(
-    entity: RecordingEntity,
-    manifestEntryAlreadyActive: boolean,
-    retryContext: ResolvedRetryContext,
+    metadata: Readonly<SlugMetadata>,
+    retryCount: number,
   ): Promise<void> {
-    const decision = decideRecordingStart({
-      attempts: this.options.recording.attempts,
-      entity,
-      retryContext,
-      scope: this.options.recording.scope,
-      specPaths: this.specPaths,
-      specRecordingActive: this.actions.isRecordingActive(),
-    })
-    this.logRetryDecision(entity.label, decision.retryContext, decision.action)
-
-    if (decision.action === 'skip') {
-      this.logRetrySkip(entity.label, decision.retryContext)
-      await this.completeSkippedEntity(
-        entity,
-        decision.reason,
-        manifestEntryAlreadyActive,
-      )
-      return
-    }
-    if (decision.action === 'continue-spec') {
-      this.activeRecordingRetryCount = Math.max(
-        this.activeRecordingRetryCount,
-        decision.retryContext.effectiveRetryCount,
-      )
-      return
-    }
-
     let startFailure: { readonly error: unknown } | undefined
     let started = false
     try {
-      started = await this.actions.startRecording(
-        decision.metadata,
-        decision.retryContext.effectiveRetryCount,
-      )
+      started = await this.actions.startRecording(metadata, retryCount)
     } catch (error) {
       startFailure = { error }
     }
     if (started) {
-      this.activeRecordingRetryCount = decision.retryContext.effectiveRetryCount
+      this.activeRecordingRetryCount = retryCount
       return
     }
 
@@ -415,22 +448,6 @@ export class WorkerRecordingCoordinator
     return inferredRetry
   }
 
-  private async completeSkippedEntity(
-    entity: RecordingEntity,
-    reason: string,
-    manifestEntryAlreadyActive: boolean,
-  ): Promise<void> {
-    if (manifestEntryAlreadyActive) {
-      return
-    }
-    await this.manifest?.completeCurrent({
-      decision: 'skipped',
-      result: entity.manifestResultWhenSkipped,
-      reason,
-      processingOutcome: 'skipped',
-    })
-  }
-
   /**
    * Finalizes the active recording and completes its manifest entry. With an
    * outcome, retention decides what is kept and the kept videos go to Allure;
@@ -466,18 +483,14 @@ export class WorkerRecordingCoordinator
           keepArtifacts,
           result,
           paths: finalized.paths,
-          processing: this.options.processing,
+          processingOperation: finalized.processingFailure
+            ? finalized.processingFailure.operation
+            : finalized.processingOperation,
           ...(finalized.processingFailure
             ? {
                 processingFailure: describeError(
                   finalized.processingFailure.error,
                 ),
-                ...(finalized.processingFailure.operation
-                  ? {
-                      processingOperation:
-                        finalized.processingFailure.operation,
-                    }
-                  : {}),
               }
             : {}),
           ...(finalized.tabs ? { tabs: finalized.tabs } : {}),

@@ -84,14 +84,36 @@ export const createReportModel = async (options: {
   // attempt number, so consume duplicate captures in worker execution order,
   // independent of fragment filenames (which contain process IDs).
   const outcomes = options.fragments
-    .toSorted((left, right) => left.startedAt.localeCompare(right.startedAt))
+    .toSorted(
+      (left, right) =>
+        left.startedAt.localeCompare(right.startedAt) ||
+        left.cid.localeCompare(right.cid) ||
+        left.completedAt.localeCompare(right.completedAt),
+    )
     .flatMap((fragment) => fragment.outcomes)
   // A worker the service never records has no manifest entries by design.
   const notRecorded = new Map<ReporterTestOutcome, string>()
   for (const fragment of options.fragments) {
-    if (fragment.notRecordedReason !== undefined) {
-      for (const outcome of fragment.outcomes) {
+    // A setup failure can prevent the service hook from running. Keep
+    // diagnostics for a supported worker missing all expected bindings.
+    const observed = fragment.outcomes.some(
+      (outcome) => !!outcome.manifestEntryId,
+    )
+    for (const outcome of fragment.outcomes) {
+      if (fragment.notRecordedReason !== undefined) {
         notRecorded.set(outcome, fragment.notRecordedReason)
+      } else if (
+        outcome.manifestEntryId === null &&
+        (observed ||
+          outcome.status === 'skipped' ||
+          outcome.status === 'pending')
+      ) {
+        notRecorded.set(outcome, 'No recording hook ran for this outcome')
+      } else if (outcome.specEntryId === null) {
+        notRecorded.set(
+          outcome,
+          'No spec recording was active for this outcome',
+        )
       }
     }
   }
@@ -100,10 +122,7 @@ export const createReportModel = async (options: {
       diagnostics,
       hasManifest: options.run !== undefined,
       match,
-      notRecordedReason:
-        outcome.specEntryId === null
-          ? 'No spec recording was active for this outcome'
-          : notRecorded.get(outcome),
+      notRecordedReason: notRecorded.get(outcome),
       outcome,
     }),
   )
@@ -118,9 +137,31 @@ export const createReportModel = async (options: {
   return {
     runId: options.runId,
     generatedAt: resolveGeneratedAt(options.run, options.fragments),
-    items,
+    items: uniqueItemIds(items),
     diagnostics,
   }
+}
+
+// Runner retries can mask the framework retry number in an effective
+// attempt. Preserve existing anchors where possible, even with repeated IDs.
+const uniqueItemIds = (items: ReportItem[]): ReportItem[] => {
+  const reserved = new Set(items.map((item) => item.id))
+  const counts = new Map<string, number>()
+  return items.map((item) => {
+    let count = counts.get(item.id) ?? 0
+    if (!count) {
+      counts.set(item.id, 1)
+      return item
+    }
+    let id: string
+    do {
+      count++
+      id = `${item.id}-${count.toString()}`
+    } while (reserved.has(id))
+    counts.set(item.id, count)
+    reserved.add(id)
+    return { ...item, id }
+  })
 }
 
 const createOutcomeReportItem = (options: {
@@ -253,14 +294,14 @@ const checkMediaAvailability = async (
       }
     }
   }
+  const root = byPath.size
+    ? await fs.realpath(outputDir).catch(() => undefined)
+    : undefined
   const pending = byPath.entries()
   await Promise.all(
     Array.from({ length: Math.min(8, byPath.size) }, async () => {
       for (const [relativePath, references] of pending) {
-        const available = await fs
-          .stat(path.resolve(outputDir, relativePath))
-          .then((stats) => stats.isFile())
-          .catch(() => false)
+        const available = !!root && (await isLocalMedia(root, relativePath))
         for (const media of references) {
           media.available = available
         }
@@ -272,6 +313,33 @@ const checkMediaAvailability = async (
   )
 }
 
+// Historical manifests remain readable. Only link to normalized relative
+// media whose target (including directory symlinks) stays under outputDir.
+const isLocalMedia = async (root: string, file: string): Promise<boolean> => {
+  if (
+    file.includes('\\') ||
+    /^[a-z]:/iu.test(file) ||
+    file.split('/').some((part) => !part || part === '.' || part === '..')
+  ) {
+    return false
+  }
+  try {
+    const target = await fs.realpath(path.resolve(root, file))
+    const relative = path.relative(root, target)
+    if (
+      !relative ||
+      relative === '..' ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative)
+    ) {
+      return false
+    }
+    return (await fs.stat(target)).isFile()
+  } catch {
+    return false
+  }
+}
+
 const createMissingMediaDiagnostic = (path: string): ReporterDiagnostic => ({
   code: 'missing-media-artifact',
   message: `Media artifact is missing: ${path}`,
@@ -281,7 +349,8 @@ const compareReportItems = (left: ReportItem, right: ReportItem): number => {
   return (
     left.spec.localeCompare(right.spec) ||
     left.testName.localeCompare(right.testName) ||
-    left.attempt - right.attempt
+    left.attempt - right.attempt ||
+    left.browser.localeCompare(right.browser)
   )
 }
 

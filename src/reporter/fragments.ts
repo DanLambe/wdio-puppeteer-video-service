@@ -216,6 +216,10 @@ const isReporterOutcome = (
   const errors = outcome.errors as unknown[] | undefined
   return (
     typeof outcome.uid === 'string' &&
+    (outcome.manifestEntryId === undefined ||
+      outcome.manifestEntryId === null ||
+      (typeof outcome.manifestEntryId === 'string' &&
+        outcome.manifestEntryId.length > 0)) &&
     (outcome.specEntryId === undefined ||
       outcome.specEntryId === null ||
       (typeof outcome.specEntryId === 'string' &&

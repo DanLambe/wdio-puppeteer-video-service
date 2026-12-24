@@ -6,6 +6,7 @@ import { persistManifestRun } from './manifest-persistence.js'
 export const aggregateManifestRun = async (
   context: ManifestRunContext,
   exitCode: number,
+  onCleanupError?: (error: unknown) => void,
 ): Promise<VideoManifestV1> => {
   const parsed = await parseManifestJournals(context)
   const completedAt = new Date().toISOString()
@@ -20,5 +21,5 @@ export const aggregateManifestRun = async (
       ? { diagnostics: parsed.diagnostics }
       : {}),
   }
-  return persistManifestRun(context, run, completedAt)
+  return persistManifestRun(context, run, completedAt, onCleanupError)
 }

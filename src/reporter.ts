@@ -31,7 +31,7 @@ import {
   MULTIREMOTE_UNSUPPORTED_REASON,
   readCapabilities,
 } from './service/protocol.js'
-import { trackSpecEntry } from './service/spec-association.js'
+import { trackManifestEntry } from './service/spec-association.js'
 
 // WDIO 10.1 keeps these fields on the event. 10.2 also exposes them on stats.
 type ReporterTestStats = TestStats & Pick<Test, 'file' | 'parentUid'>
@@ -65,7 +65,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
   private _fragment: PendingReporterFragment | undefined
   private _outputDir: string
   private _runnerRetry = 0
-  private _specEntry: ReturnType<typeof trackSpecEntry> | undefined
+  private _manifestEntry: ReturnType<typeof trackManifestEntry> | undefined
   private readonly _capturedOutcomes = new Set<string>()
   private _flushComplete = true
 
@@ -99,9 +99,9 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     )
     this._outputDir = context?.outputDir ?? this._outputDir
     this._runnerRetry = workerContext?.specFileRetryAttempt ?? 0
-    this._specEntry?.dispose()
-    this._specEntry = context
-      ? trackSpecEntry(context.runId, runnerStats.cid)
+    this._manifestEntry?.dispose()
+    this._manifestEntry = context
+      ? trackManifestEntry(context.runId, runnerStats.cid)
       : undefined
     this._capturedOutcomes.clear()
     // The service skips these workers before they start, as `shouldRun` does.
@@ -141,8 +141,10 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     this._captureOutcome(testStats, false)
   }
 
-  override onTestEnd(testStats: TestStats): void {
-    this._captureOutcome(testStats, false)
+  override onTestEnd(testStats: TestStats | undefined): void {
+    if (testStats) {
+      this._captureOutcome(testStats, false)
+    }
   }
 
   override onSuiteEnd(suite: SuiteStats): void {
@@ -155,7 +157,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
 
   private _finishScenario(suite: SuiteStats): void {
     if (suite.type === 'scenario') {
-      this._specEntry?.finishEntity()
+      this._manifestEntry?.finishEntity()
     }
   }
 
@@ -165,8 +167,8 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
       return
     }
     this._fragment = undefined
-    this._specEntry?.dispose()
-    this._specEntry = undefined
+    this._manifestEntry?.dispose()
+    this._manifestEntry = undefined
     const completedFragment: ReporterFragmentV1 = {
       ...fragment,
       completedAt: new Date().toISOString(),
@@ -210,10 +212,10 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     const parent = testStats.parent?.trim()
     const containerName = scenarioSuite?.title.trim()
     const testName = testStats.title?.trim() || fullName || 'unknown test'
-    const specEntryId = this._specEntry?.current
+    const manifestEntryId = this._manifestEntry?.current
     fragment.outcomes.push({
       uid: testStats.uid,
-      ...(specEntryId !== undefined ? { specEntryId } : {}),
+      ...(manifestEntryId !== undefined ? { manifestEntryId } : {}),
       runId: fragment.runId,
       cid: fragment.cid,
       spec: this._resolveSpec(testStats, scenarioSuite, fragment.specs),
@@ -239,7 +241,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     // All the steps of a Cucumber scenario share its recording, including
     // any remaining steps after a reload.
     if (!scenarioSuite) {
-      this._specEntry?.finishEntity()
+      this._manifestEntry?.finishEntity()
     }
   }
 

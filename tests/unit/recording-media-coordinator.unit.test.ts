@@ -1287,7 +1287,7 @@ describe('RecordingMediaCoordinator', () => {
     expect(completeDeferred).toHaveBeenCalledWith('merge-entry', {
       decision: 'recorded',
       paths: [outputPath],
-      processingOperation: 'transcode',
+      processingOperation: 'merge',
       processingOutcome: 'completed',
     })
   })

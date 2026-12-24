@@ -366,7 +366,7 @@ export class RecordingMediaCoordinator {
   async finalizeSegment(
     segment: ActiveSegment,
     held?: Pick<HeldSegment, 'part' | 'tab'>,
-  ): Promise<void> {
+  ): Promise<undefined | 'transcoded' | 'transcode-failed'> {
     let recordedSize: number
     try {
       const stats = await this.fileSystem.stat(segment.recordingPath)
@@ -415,7 +415,7 @@ export class RecordingMediaCoordinator {
       return
     }
 
-    await this.transcodeSegment(segment, held)
+    return this.transcodeSegment(segment, held)
   }
 
   async flush(): Promise<void> {
@@ -618,7 +618,7 @@ export class RecordingMediaCoordinator {
   private async transcodeSegment(
     segment: ActiveSegment,
     held?: Pick<HeldSegment, 'part' | 'tab'>,
-  ): Promise<void> {
+  ): Promise<'transcoded' | 'transcode-failed'> {
     const transcodedPath = await this.mediaPipeline.transcode({
       deleteOriginal: segment.transcodeOptions.deleteOriginal,
       ...(segment.transcodeOptions.ffmpegArgs === undefined
@@ -630,7 +630,7 @@ export class RecordingMediaCoordinator {
     if (transcodedPath) {
       segment.outputPath = transcodedPath
       this.recordRetainedSegment(transcodedPath, held)
-      return
+      return 'transcoded'
     }
 
     this.log(
@@ -642,6 +642,7 @@ export class RecordingMediaCoordinator {
       `Transcode failed, keeping original recording: ${segment.recordingPath}`,
       true,
     )
+    return 'transcode-failed'
   }
 
   /** Each manifest entry waits for all of its deferred tasks. */
@@ -778,7 +779,8 @@ export class RecordingMediaCoordinator {
       decision: 'recorded',
       paths: [transcodedPath],
       processingOutcome: 'completed',
-      processingOperation: 'transcode',
+      // The follow-up transcode replaces the entire merge on success.
+      processingOperation: replaces ? 'transcode' : 'merge',
       ...(replaces ? { replaces } : {}),
     })
   }

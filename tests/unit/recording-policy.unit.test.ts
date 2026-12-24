@@ -1,6 +1,5 @@
 import type { Frameworks } from '@wdio/types'
 import { describe, expect, it } from 'vitest'
-import { resolveServiceConfiguration } from '../../src/service/options.js'
 import {
   normalizeScenarioEntity,
   normalizeTestEntity,
@@ -12,7 +11,6 @@ import {
   createRetryTrackingKey,
   decideRecordingStart,
   evaluateRecordingEligibility,
-  resolveProcessingOperation,
   resolveRecordingAttempt,
   selectCaptureMode,
   shouldRetainRecording,
@@ -294,14 +292,12 @@ describe('recording policy', () => {
   )
 
   it('builds manifest completion decisions for retention and processing', () => {
-    const baseProcessing = resolveServiceConfiguration().options.processing
     expect(
       createCompletedManifestOptions({
         deferred: false,
         keepArtifacts: false,
         result: 'passed',
         paths: [],
-        processing: baseProcessing,
       }),
     ).toMatchObject({
       decision: 'discarded',
@@ -310,17 +306,13 @@ describe('recording policy', () => {
       result: 'passed',
     })
 
-    const mergeProcessing = resolveServiceConfiguration({
-      processing: { merge: { enabled: true } },
-    }).options.processing
-    expect(resolveProcessingOperation(mergeProcessing)).toBe('merge')
     expect(
       createCompletedManifestOptions({
         deferred: true,
         keepArtifacts: true,
         result: 'failed',
         paths: ['capture.webm'],
-        processing: mergeProcessing,
+        processingOperation: 'merge',
       }),
     ).toMatchObject({
       decision: 'recorded',
@@ -329,18 +321,12 @@ describe('recording policy', () => {
       result: 'failed',
     })
 
-    const transcodeProcessing = resolveServiceConfiguration({
-      processing: { format: 'mp4', transcode: { enabled: true } },
-    }).options.processing
-    expect(resolveProcessingOperation(transcodeProcessing)).toBe('transcode')
-    expect(resolveProcessingOperation(baseProcessing)).toBeUndefined()
     expect(
       createCompletedManifestOptions({
         deferred: false,
         keepArtifacts: true,
         result: 'passed',
         paths: [],
-        processing: baseProcessing,
       }),
     ).toMatchObject({
       decision: 'failed',
@@ -353,7 +339,7 @@ describe('recording policy', () => {
         keepArtifacts: true,
         result: 'passed',
         paths: ['capture.mp4'],
-        processing: transcodeProcessing,
+        processingOperation: 'transcode',
       }),
     ).toMatchObject({
       decision: 'recorded',
@@ -375,9 +361,6 @@ describe('recording policy', () => {
           keepArtifacts,
           result: 'failed',
           paths,
-          processing: resolveServiceConfiguration({
-            processing: { format: 'mp4', transcode: { enabled: true } },
-          }).options.processing,
         }),
       ).toEqual({
         decision: 'failed',
@@ -401,9 +384,6 @@ describe('recording policy', () => {
         keepArtifacts: true,
         result: 'failed',
         paths: ['part1.webm'],
-        processing: resolveServiceConfiguration({
-          processing: { format: 'mp4', transcode: { enabled: true } },
-        }).options.processing,
         processingFailure: 'Transcode failed',
         processingOperation: 'transcode',
         tabs,

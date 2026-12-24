@@ -47,6 +47,7 @@ import {
   normalizeScenarioOutcome,
   normalizeTestEntity,
   normalizeTestOutcome,
+  type ScenarioResultOptions,
 } from './recording-entity.js'
 import { RecordingMediaCoordinator } from './recording-media-coordinator.js'
 import type { WorkerRecordingCoordinatorPort } from './worker-recording-coordinator.js'
@@ -86,6 +87,7 @@ export class WdioPuppeteerVideoWorkerRuntime
   private readonly _recordingController: RecordingController
   private readonly _contextFollower: ContextFollower
   private readonly _config: unknown
+  private _cucumberOpts: ScenarioResultOptions | undefined
   private _followContexts = false
   private _removeRefreshHook: (() => void) | undefined
   private _isChromium = false
@@ -295,6 +297,9 @@ export class WdioPuppeteerVideoWorkerRuntime
 
   private configureSession(config: unknown, cid: string): void {
     validateLauncherWorkerConfiguration(config)
+    this._cucumberOpts = (
+      config as { cucumberOpts?: ScenarioResultOptions } | undefined
+    )?.cucumberOpts
     const manifestContext = readManifestRunContext(config)
     const framework = normalizeManifestFramework(
       (config as { framework?: unknown } | undefined)?.framework,
@@ -304,6 +309,7 @@ export class WdioPuppeteerVideoWorkerRuntime
           context: manifestContext,
           cid,
           framework,
+          processingTiming: this._options.processing.timing,
           failurePolicy: this._options.failurePolicy,
           readDimensions: (filePath) =>
             this._ffmpegRuntime.readMediaDimensions(filePath),
@@ -456,10 +462,16 @@ export class WdioPuppeteerVideoWorkerRuntime
   }
 
   async afterScenario(
-    _world: Frameworks.World,
+    world: Frameworks.World,
     result: Frameworks.PickleResult,
   ): Promise<void> {
-    await this._recordingCoordinator.endEntity(normalizeScenarioOutcome(result))
+    await this._recordingCoordinator.endEntity(
+      normalizeScenarioOutcome(
+        result,
+        world?.result?.status,
+        this._cucumberOpts,
+      ),
+    )
   }
 
   async after(): Promise<void> {

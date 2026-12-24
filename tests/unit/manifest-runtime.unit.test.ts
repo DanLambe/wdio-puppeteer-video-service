@@ -25,8 +25,8 @@ import {
 } from '../../src/service/manifest-runtime.js'
 import type { MediaDimensions } from '../../src/service/media-metadata.js'
 import {
-  noteSpecEntry,
-  trackSpecEntry,
+  noteManifestEntry,
+  trackManifestEntry,
 } from '../../src/service/spec-association.js'
 
 const tempDirs: string[] = []
@@ -41,6 +41,7 @@ const createRecorder = async (
   outputDir: string,
   cid = '0-0',
   framework: 'mocha' | 'jasmine' | 'cucumber' | 'unknown' = 'mocha',
+  processingTiming: 'after-test' | 'after-worker' = 'after-test',
 ) => {
   const context = await createManifestRunContext(outputDir)
   const readDimensions = vi.fn(
@@ -51,6 +52,7 @@ const createRecorder = async (
     context,
     cid,
     framework,
+    processingTiming,
     readDimensions,
   })
   recorder.configureSession({
@@ -480,25 +482,25 @@ describe('manifest runtime', () => {
 
   it('isolates active spec associations by run and worker and stops tracking on disposal', async () => {
     const { context, recorder } = await createRecorder(await createTempDir())
-    const tracker = trackSpecEntry(context.runId, '0-0')
+    const tracker = trackManifestEntry(context.runId, '0-0')
     try {
       const id = await recorder.beginEntity({
         scope: 'spec',
         specPaths: ['shared.ts'],
       })
-      noteSpecEntry(context.runId, '0-1', 'other-worker')
-      noteSpecEntry('other-run', '0-0', 'other-run')
+      noteManifestEntry(context.runId, '0-1', 'other-worker')
+      noteManifestEntry('other-run', '0-0', 'other-run')
       expect(tracker.current).toBe(id)
     } finally {
       tracker.dispose()
     }
-    noteSpecEntry(context.runId, '0-0', 'late-entry')
+    noteManifestEntry(context.runId, '0-0', 'late-entry')
     expect(tracker.current).toBeUndefined()
   })
 
-  it('retires a shared recording only after both closure and its last outcome', async () => {
+  it('publishes a new binding for each execution regardless of completion order', async () => {
     const { context, recorder } = await createRecorder(await createTempDir())
-    const tracker = trackSpecEntry(context.runId, '0-0')
+    const tracker = trackManifestEntry(context.runId, '0-0')
     const start = () =>
       recorder.beginEntity({ scope: 'spec', specPaths: ['shared.ts'] })
     const close = () =>
@@ -506,7 +508,7 @@ describe('manifest runtime', () => {
     try {
       const first = await start()
       tracker.finishEntity()
-      expect(tracker.current).toBe(first)
+      expect(tracker.current).toBeNull()
       expect(await start()).toBe(first)
       await close()
       expect(tracker.current).toBe(first)
@@ -515,12 +517,57 @@ describe('manifest runtime', () => {
       const second = await start()
       expect(second).not.toBe(first)
       tracker.finishEntity()
-      expect(tracker.current).toBe(second)
+      expect(tracker.current).toBeNull()
       await close()
       expect(tracker.current).toBeNull()
     } finally {
       tracker.dispose()
     }
+  })
+
+  it('routes a late result only to its named entry and preserves configured timing without work', async () => {
+    const { context, recorder } = await createRecorder(
+      await createTempDir(),
+      '0-0',
+      'mocha',
+      'after-worker',
+    )
+    const input = {
+      test: { title: 'click', parent: 'checkout' },
+      scope: 'test' as const,
+      specPaths: ['a.ts'],
+    }
+    const closed = await recorder.beginEntity(input)
+    await recorder.completeCurrent({
+      decision: 'discarded',
+      result: 'unknown',
+      processingOutcome: 'skipped',
+    })
+    const skipped = await recorder.beginEntity(input)
+    await recorder.completeCurrent({
+      decision: 'skipped',
+      result: 'unknown',
+      processingOutcome: 'skipped',
+    })
+    await recorder.recordResult('passed', skipped)
+    await recorder.recordResult('failed')
+    const current = await recorder.beginEntity(input)
+    await recorder.recordResult('failed', closed)
+    await recorder.completeCurrent({ decision: 'recorded', result: 'passed' })
+    const entries = firstRun(await aggregateManifestRun(context, 1)).entries
+    expect(entries.map((entry) => entry.test?.fullName)).toEqual(
+      Array(3).fill('checkout click'),
+    )
+    expect(entries.map((entry) => entry.processing.timing)).toEqual(
+      Array(3).fill('after-worker'),
+    )
+    expect(entries.find((entry) => entry.id === closed)?.result).toBe('failed')
+    expect(entries.find((entry) => entry.id === skipped)?.result).toBe('passed')
+    expect(entries.find((entry) => entry.id === current)?.processing).toEqual({
+      timing: 'after-worker',
+      outcome: 'not-required',
+    })
+    expect(entries.find((entry) => entry.id === current)?.result).toBe('passed')
   })
 
   it('tracks retries and aggregates spec-scope failures across tests', async () => {
@@ -570,6 +617,7 @@ describe('manifest runtime', () => {
       outputDir,
       '2-0',
       'cucumber',
+      'after-worker',
     )
     const entryId = await recorder.beginEntity({
       test: { title: 'deferred', file: 'features/deferred.feature' },
@@ -665,7 +713,7 @@ describe('manifest runtime', () => {
       decision: 'skipped',
       result: 'unknown',
     })
-    await recorder.recordResult('passed')
+    await recorder.recordResult('passed', firstId)
     recorder.markCaptureStarted()
     await expect(
       recorder.completeCurrent({ decision: 'failed', result: 'failed' }),
@@ -800,6 +848,82 @@ describe('manifest runtime', () => {
         expect.objectContaining({ code: 'malformed-final-journal-line' }),
       ]),
     )
+  })
+
+  it('diagnoses malformed tools without poisoning history or overriding a good event', async () => {
+    const outputDir = await createTempDir()
+    const { context, recorder } = await createRecorder(outputDir)
+    await recorder.noteFfmpegVersion('6.1')
+    const directory = journalDir(outputDir, context.runId)
+    const journal = path.join(
+      directory,
+      firstString(await fs.readdir(directory)),
+    )
+    for (const tools of [
+      { ffmpeg: 42 },
+      { service: ' ' },
+      { extra: 'ignored' },
+      ['bad'],
+      { ['__proto__']: 'x' },
+    ]) {
+      await fs.appendFile(
+        journal,
+        `${JSON.stringify({ type: 'tools', tools })}\n`,
+      )
+    }
+    const run = firstRun(await aggregateManifestRun(context, 1))
+    expect(run.tools).toEqual({ ...context.tools, ffmpeg: '6.1' })
+    expect(run.diagnostics).toHaveLength(5)
+    expect(
+      isVideoManifest(
+        await aggregateManifestRun(
+          await createManifestRunContext(outputDir),
+          0,
+        ),
+      ),
+    ).toBe(true)
+  })
+
+  it('keeps good bytes and journals on invalid exit codes or candidate metadata', async () => {
+    const outputDir = await createTempDir()
+    const file = path.join(outputDir, 'manifest.json')
+    await aggregateManifestRun(await createManifestRunContext(outputDir), 0)
+    const good = await fs.readFile(file)
+    const { context, recorder } = await createRecorder(outputDir)
+    await recorder.noteFfmpegVersion('6.1')
+    for (const code of [-1, Number.NaN, 1.2]) {
+      await expect(aggregateManifestRun(context, code)).rejects.toThrow(
+        /exitCode/u,
+      )
+    }
+    await expect(
+      aggregateManifestRun({ ...context, startedAt: 'invalid' }, 1),
+    ).rejects.toThrow(/startedAt/u)
+    expect(await fs.readFile(file)).toEqual(good)
+    expect(await fs.readdir(journalDir(outputDir, context.runId))).toHaveLength(
+      1,
+    )
+    const later = await aggregateManifestRun(
+      await createManifestRunContext(outputDir),
+      1,
+    )
+    expect(later.runs).toHaveLength(2)
+    expect(isVideoManifest(later)).toBe(true)
+  })
+
+  it('distinguishes failed cleanup after successful publication', async () => {
+    const outputDir = await createTempDir()
+    const { context, recorder } = await createRecorder(outputDir)
+    await recorder.noteFfmpegVersion('6.1')
+    vi.spyOn(fs, 'rm').mockRejectedValueOnce(new Error('busy'))
+    await expect(aggregateManifestRun(context, 1)).rejects.toThrow(
+      /published.*cleanup/iu,
+    )
+    const contents = await fs.readFile(
+      path.join(outputDir, 'manifest.json'),
+      'utf8',
+    )
+    expect(firstRun(JSON.parse(contents)).exitCode).toBe(1)
   })
 
   it('serializes concurrent launchers into distinct run records', async () => {

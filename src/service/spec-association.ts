@@ -1,63 +1,43 @@
-// The service and reporter share a WDIO worker. A reload can close a spec
-// recording before the test's outcome arrives, or between tests. Retire its
-// ID once both the recording and its last test or scenario have finished.
-interface SpecAssociation {
-  id: string | null
-  closed: boolean
-  reported: boolean
-}
-
-const entries = new Map<string, SpecAssociation | undefined>()
+// The optional reporter consumes one binding per execution. The service
+// publishes it at every begin, including continued spans and exclusions.
+// Service completion (including reload) never consumes a reporter binding.
+const entries = new Map<string, string | null | undefined>()
 
 const workerKey = (runId: string, cid: string): string =>
   JSON.stringify([runId, cid])
 
-interface SpecEntryTracker {
+interface ManifestEntryTracker {
   readonly current: string | null | undefined
   finishEntity(): void
   dispose(): void
 }
 
-export const trackSpecEntry = (
+export const trackManifestEntry = (
   runId: string,
   cid: string,
-): SpecEntryTracker => {
+): ManifestEntryTracker => {
   const key = workerKey(runId, cid)
-  entries.set(key, undefined)
+  entries.set(key, null)
   return {
     get current() {
-      return entries.get(key)?.id
+      return entries.get(key)
     },
     finishEntity() {
-      const entry = entries.get(key)
-      if (entry) {
-        entry.reported = true
-        if (entry.closed) {
-          entry.id = null
-        }
+      if (entries.get(key) !== undefined) {
+        entries.set(key, null)
       }
     },
     dispose: () => entries.delete(key),
   }
 }
 
-export const noteSpecEntry = (runId: string, cid: string, id: string): void => {
-  const key = workerKey(runId, cid)
-  if (entries.has(key)) {
-    entries.set(key, { id, closed: false, reported: false })
-  }
-}
-
-export const closeSpecEntry = (
+export const noteManifestEntry = (
   runId: string,
   cid: string,
-  id: string,
+  id: string | undefined,
 ): void => {
-  const entry = entries.get(workerKey(runId, cid))
-  if (entry?.id === id) {
-    entry.closed = true
-    if (entry.reported) {
-      entry.id = null
-    }
+  const key = workerKey(runId, cid)
+  if (entries.has(key)) {
+    entries.set(key, id)
   }
 }

@@ -771,6 +771,7 @@ export class RecordingController implements ContextFollowerTarget {
     const deferredTaskCount = this.media.pendingTaskCount
     let tabs: ReadonlyMap<number, SegmentTab> | undefined
     let processingFailure: RecordingMediaFinalization['processingFailure']
+    let processingOperation: RecordingMediaFinalization['processingOperation']
     let kept: readonly HeldSegment[] = []
     this.confirmGap()
     this.confirmUnresumedTabClose()
@@ -786,7 +787,9 @@ export class RecordingController implements ContextFollowerTarget {
           // and the merge follow under their usual rules.
           await this.encodeHeldSpools()
           kept = this.captureSession.heldSegments
-          processingFailure = await this.finalizeHeldSegmentsReportingFailure()
+          const processed = await this.finalizeHeldSegments()
+          processingFailure = processed.processingFailure
+          processingOperation = processed.processingOperation
         }
         if (processingFailure) {
           // The files kept so far are reported as they are: never merged, and
@@ -820,6 +823,12 @@ export class RecordingController implements ContextFollowerTarget {
           const mergeOutcome = this.media.shouldDefer
             ? this.media.queueDeferredMerge()
             : await this.media.mergeCurrentSegments()
+          if (
+            mergeOutcome?.kind === 'completed' ||
+            mergeOutcome?.kind === 'queued'
+          ) {
+            processingOperation = 'merge'
+          }
           if (mergeOutcome?.kind === 'failed') {
             processingFailure = {
               error: new Error(mergeOutcome.reason),
@@ -849,7 +858,7 @@ export class RecordingController implements ContextFollowerTarget {
     }
     return {
       ...(this.captureFailure ? { captureFailure: this.captureFailure } : {}),
-      deferred: this.media.pendingTaskCount > deferredTaskCount,
+      ...this.processingStatus(deferredTaskCount, processingOperation),
       paths,
       ...(processingFailure ? { processingFailure } : {}),
       ...(tabs?.size ? { tabs } : {}),
@@ -918,7 +927,8 @@ export class RecordingController implements ContextFollowerTarget {
     await this.stopRecording()
     await this.encodeHeldSpools()
     const kept = this.captureSession.heldSegments
-    const processingFailure = await this.finalizeHeldSegmentsReportingFailure()
+    const { processingFailure, processingOperation } =
+      await this.finalizeHeldSegments()
     const paths = processingFailure
       ? await this.media.findExisting(this.captureSession.filePaths)
       : this.captureSession.recordedPaths
@@ -932,7 +942,7 @@ export class RecordingController implements ContextFollowerTarget {
     const tabs = this.readRetainedSegmentTabs(paths)
     return {
       ...(this.captureFailure ? { captureFailure: this.captureFailure } : {}),
-      deferred: this.media.pendingTaskCount > deferredTaskCount,
+      ...this.processingStatus(deferredTaskCount, processingOperation),
       paths,
       ...(processingFailure ? { processingFailure } : {}),
       ...(tabs.size ? { tabs } : {}),
@@ -982,35 +992,61 @@ export class RecordingController implements ContextFollowerTarget {
     }
   }
 
-  /**
-   * Finalizes the held segments of a kept recording. A processing error is
-   * returned, not thrown, so the recording can still be reported with the
-   * files it has before the error is applied.
-   */
-  private async finalizeHeldSegmentsReportingFailure(): Promise<
-    { readonly error: unknown } | undefined
-  > {
-    try {
-      await this.finalizeHeldSegments()
-      return undefined
-    } catch (error) {
-      return { error }
-    }
+  private processingStatus(
+    previousTasks: number,
+    operation: RecordingMediaFinalization['processingOperation'],
+  ): Pick<RecordingMediaFinalization, 'deferred' | 'processingOperation'> {
+    const deferred = this.media.pendingTaskCount > previousTasks
+    // A queued merge identifies itself. Other new jobs are per-part
+    // transcodes, including parts kept unmerged across a reload.
+    const processingOperation =
+      operation ?? (deferred ? 'transcode' : undefined)
+    return { deferred, ...(processingOperation ? { processingOperation } : {}) }
   }
 
-  /**
-   * Finalizes each held segment in part order. A segment stays held until its
-   * finalization returns, so one that throws is still among the recording's
-   * files, with every segment after it.
-   */
-  private async finalizeHeldSegments(): Promise<void> {
+  // A segment that throws stays held with its successors. Report the actual
+  // operation on the stopped parts, including a warn-only transcode failure.
+  private async finalizeHeldSegments(): Promise<
+    Pick<
+      RecordingMediaFinalization,
+      'processingFailure' | 'processingOperation'
+    >
+  > {
+    let processingOperation: RecordingMediaFinalization['processingOperation']
+    let processingFailure: RecordingMediaFinalization['processingFailure']
     for (const held of this.captureSession.heldSegments) {
-      await this.media.finalizeSegment(held.segment, held)
-      this.captureSession.releaseHeldSegment(held)
-      this.log(
-        'debug',
-        `[WdioPuppeteerVideoService] Finalized segment ${held.part.toString()} (${held.segment.outputPath})`,
-      )
+      try {
+        const result = await this.media.finalizeSegment(held.segment, held)
+        if (result === 'transcoded') {
+          processingOperation = 'transcode'
+        } else if (result === 'transcode-failed') {
+          processingFailure ??= {
+            error: new Error('Transcode failed, keeping original recording'),
+            operation: 'transcode',
+            warnOnly: true,
+          }
+        }
+        this.captureSession.releaseHeldSegment(held)
+        this.log(
+          'debug',
+          `[WdioPuppeteerVideoService] Finalized segment ${held.part.toString()} (${held.segment.outputPath})`,
+        )
+      } catch (error) {
+        return {
+          processingFailure: {
+            error,
+            operation:
+              this.captureSession.missingSegmentParts.includes(held.part) ||
+              !held.segment.transcode
+                ? 'capture'
+                : 'transcode',
+          },
+        }
+      }
+    }
+    return {
+      ...(processingOperation ? { processingOperation } : {}),
+      ...(processingFailure ? { processingFailure } : {}),
     }
   }
 

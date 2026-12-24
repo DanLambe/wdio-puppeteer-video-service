@@ -334,7 +334,14 @@ Unknown integrations are rejected instead of being silently ignored.
 - Retry context is passed from the launcher to each worker through WDIO's
   configuration boundary; no retry-state files are written to the artifact
   directory.
-- `scope: 'spec'` records one artifact per spec and uses the aggregate spec result.
+- `scope: 'spec'` groups consecutive eligible tests or scenarios into one
+  recording. A filtered entity or a first attempt under `attempts: 'retries'`
+  ends the current recording before that entity runs. It gets a separate
+  skipped capture in the manifest. The next eligible entity starts a new
+  recording. Retention uses the results and retries in each recording.
+- Cucumber filters use the scenario's pickle tags (including inherited tags)
+  and feature URI. Filters control when the service records at framework hook
+  boundaries. They cannot redact content left on screen when recording resumes.
 - With `capture.encoding: 'deferred'`, or `'auto'` for a recording that may be
   discarded, a discarded recording's frames are deleted unencoded, and a kept
   one is encoded when its test ends. `'auto'` decides when the recording
@@ -630,6 +637,17 @@ without mixing worker journals. Existing valid run records are retained whenever
 the manifest is aggregated; the service does not prune old runs, so archive or
 remove `manifest.json` when a long-lived `outputDir` should start a new history.
 
+The manifest stores the configured `processing.timing` even for skipped
+captures and recordings that need no processing. An operation describes work
+actually queued or performed. A successful merge followed by an MP4 transcode
+reports `merge`. If the transcode fails, it reports `transcode`. A pending
+outcome indicates deferred work still outstanding.
+
+Invalid journal updates to tool versions produce diagnostics. An invalid run
+(such as a negative exit code) prevents publication and leaves the previous
+manifest and worker journals in place. A journal cleanup warning after
+publication means the new manifest is already available.
+
 Each segment records which browser tab or window it filmed as an optional
 `tab`: an `ordinal` that numbers the recording's tabs from 1 in the order it
 first used them, a `reason` the segment started there, and a `contextHash`.
@@ -752,6 +770,11 @@ counts shared files once. When a recording used more than one segment, each vide
 labelled with its tab, such as "Tab 2 · test command". A merged video lists its
 tab sequence, such as "Tabs 1 → 2 → 1".
 
+Each outcome uses its worker's recording ID. A skipped test whose recording
+hook never ran has no video, even when another test has the same title.
+Older fragments without a binding can still match by title. Ambiguous
+matches appear in diagnostics. Media links must resolve inside `outputDir`.
+
 ```typescript
 import WdioPuppeteerVideoReporter from 'wdio-puppeteer-video-service/reporter'
 
@@ -797,7 +820,7 @@ incompatible build falls back to WebM capture plus H.264 transcode.
 ## Parallel Performance Tuning
 
 - Use `recording.attempts: 'retries'` and `recording.retain: 'retries'` to reduce capture work.
-- Use `recording.scope: 'spec'` when one artifact per spec is sufficient.
+- Use `recording.scope: 'spec'` to share a recording across consecutive eligible tests. Exclusions and session reloads split it.
 - Set `capture.framePriming: false` or `recording.windowChanges: 'ignore'` to reduce capture churn when those tradeoffs are acceptable.
 - Limit recorders with `concurrency.maxRecordingsPerProcess` and `maxRecordingsGlobal`.
 - Use `concurrency.startMode: 'fast-fail'` to bound contention waits.

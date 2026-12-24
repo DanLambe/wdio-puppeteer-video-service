@@ -33,6 +33,8 @@ export interface ReporterErrorDetails {
 export interface ReporterTestOutcome {
   uid: string
   /** null means no active recording. An absent ID permits legacy matching. */
+  manifestEntryId?: string | null
+  /** Legacy spec-only worker association. */
   specEntryId?: string | null
   scenarioRetry?: number
   runId: string

@@ -140,6 +140,37 @@ describe('WdioPuppeteerVideoLauncher', () => {
     ).toBe(true)
   })
 
+  it('continues report generation when only journal cleanup fails after publication', async () => {
+    const outputDir = await createTempDir()
+    const writeLog = vi.fn()
+    const report = vi.fn(generateVideoReportForRun)
+    const launcher = new LauncherRuntime({ outputDir }, undefined, {
+      writeLog,
+      generateVideoReportForRun: report,
+      aggregateManifestRun: async (context, code, onCleanupError) => {
+        const cleanup = vi
+          .spyOn(fs, 'rm')
+          .mockRejectedValueOnce(new Error('journal busy'))
+        try {
+          return await aggregateManifestRun(context, code, onCleanupError)
+        } finally {
+          cleanup.mockRestore()
+        }
+      },
+    })
+    await launcher.onPrepare()
+    await launcher.onComplete(1)
+    expect(report).toHaveBeenCalledOnce()
+    expect(report.mock.calls[0]?.[0].manifest).toMatchObject({
+      runs: [{ exitCode: 1 }],
+    })
+    expect(writeLog.mock.calls.map((call) => call[2])).toContainEqual(
+      expect.stringContaining(
+        'Published manifest.json but journal cleanup failed: journal busy',
+      ),
+    )
+  })
+
   describe('orphaned spool recovery', () => {
     const track = { codec: 'png', fps: 25, height: 600, width: 800 } as const
 

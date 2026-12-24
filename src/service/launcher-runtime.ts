@@ -149,7 +149,16 @@ export class LauncherRuntime {
     const manifest = await this._runManifestTask(
       'aggregate manifest journals',
       () =>
-        this._composition.aggregateManifestRun(manifestRunContext, exitCode),
+        this._composition.aggregateManifestRun(
+          manifestRunContext,
+          exitCode,
+          (error) => {
+            this._log(
+              'warn',
+              `[WdioPuppeteerVideoService] Published manifest.json but journal cleanup failed: ${normalization.describeError(error)}.`,
+            )
+          },
+        ),
     )
     if (!manifest) {
       return

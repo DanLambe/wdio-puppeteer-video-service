@@ -9,6 +9,7 @@ import type {
   ManifestEntryV1,
   ManifestFinalArtifact,
   ManifestFramework,
+  ManifestProcessing,
   ManifestProcessingOutcome,
   ManifestProtocol,
   ManifestRecordingScope,
@@ -25,7 +26,7 @@ import {
 import { hashPrivateValue, normalizeManifestPath } from './manifest-paths.js'
 import type { MediaDimensions } from './media-metadata.js'
 import { extractPartNumber } from './paths.js'
-import { closeSpecEntry, noteSpecEntry } from './spec-association.js'
+import { noteManifestEntry } from './spec-association.js'
 
 export { aggregateManifestRun } from './manifest-aggregation.js'
 export type {
@@ -50,7 +51,10 @@ export {
 
 export interface ManifestEntityInput {
   readonly test?: Partial<
-    Pick<Frameworks.Test, 'file' | 'fullName' | 'fullTitle' | 'title'>
+    Pick<
+      Frameworks.Test,
+      'file' | 'parent' | 'fullName' | 'fullTitle' | 'title'
+    >
   >
   readonly scope: ManifestRecordingScope
   readonly specPaths: string[]
@@ -95,6 +99,7 @@ export class ManifestWorkerRecorder {
   private readonly cid: string
   private readonly framework: ManifestFramework
   private readonly journal: ManifestJournalWriter
+  private readonly processingTiming: ManifestProcessing['timing']
   private readonly readDimensions:
     | ((filePath: string) => Promise<MediaDimensions | undefined>)
     | undefined
@@ -107,18 +112,19 @@ export class ManifestWorkerRecorder {
   }
   private sessionHash = hashPrivateValue('unavailable', 'unavailable')
   private current: ManifestEntryDraft | undefined
-  private lastCompletedEntryId: string | undefined
 
   constructor(options: {
     readonly context: ManifestRunContext
     readonly cid: string
     readonly framework: ManifestFramework
+    readonly processingTiming?: ManifestProcessing['timing']
     readonly failurePolicy?: 'error' | 'warn'
     readonly onJournalError?: (operation: string, error: unknown) => void
     readonly readDimensions?: (
       filePath: string,
     ) => Promise<MediaDimensions | undefined>
   }) {
+    this.processingTiming = options.processingTiming ?? 'after-test'
     this.context = options.context
     this.cid = options.cid
     this.framework = options.framework
@@ -156,15 +162,13 @@ export class ManifestWorkerRecorder {
 
   async beginEntity(input: ManifestEntityInput): Promise<string> {
     if (input.scope === 'spec' && this.current) {
-      noteSpecEntry(this.context.runId, this.cid, this.current.id)
+      noteManifestEntry(this.context.runId, this.cid, this.current.id)
       return this.current.id
     }
 
     const draft = this.createDraft(input)
     this.current = draft
-    if (draft.scope === 'spec') {
-      noteSpecEntry(this.context.runId, this.cid, draft.id)
-    }
+    noteManifestEntry(this.context.runId, this.cid, draft.id)
     const interruptionCheckpoint = await this.buildEntry(
       draft,
       {
@@ -192,6 +196,8 @@ export class ManifestWorkerRecorder {
     input: ManifestEntityInput,
     options: { readonly reason: string; readonly result: ManifestResult },
   ): Promise<string> {
+    // Overlapping parallel tests have no serial worker association.
+    noteManifestEntry(this.context.runId, this.cid, undefined)
     const entry = await this.buildEntry(
       this.createDraft(input),
       {
@@ -217,8 +223,13 @@ export class ManifestWorkerRecorder {
       input.test?.fullTitle?.trim() ||
       input.test?.fullName?.trim() ||
       'unknown test'
+    const parent = input.test?.parent
     const fullName =
-      input.test?.fullTitle?.trim() || input.test?.fullName?.trim()
+      input.test?.fullTitle?.trim() ||
+      input.test?.fullName?.trim() ||
+      (this.framework === 'mocha' && typeof parent === 'string' && parent.trim()
+        ? `${parent.trim()} ${testName}`
+        : undefined)
     // The coordinator resolves retries before the interruption checkpoint.
     // A shared recording keeps the attempt that opened it.
     const attempt = Math.max(1, Math.floor(input.attempt ?? 1))
@@ -249,18 +260,21 @@ export class ManifestWorkerRecorder {
     this.current.captureStartedAt ??= new Date().toISOString()
   }
 
-  async recordResult(result: ManifestResult): Promise<void> {
-    if (this.current) {
+  async recordResult(
+    result: ManifestResult,
+    entryId: string | undefined = this.currentEntryId,
+  ): Promise<void> {
+    if (!entryId) {
+      return
+    }
+    if (this.current?.id === entryId) {
       this.current.cumulativeResult = combineResults(
         this.current.cumulativeResult,
         result,
       )
       return
     }
-    if (!this.lastCompletedEntryId) {
-      return
-    }
-    const existing = this.completedEntries.get(this.lastCompletedEntryId)
+    const existing = this.completedEntries.get(entryId)
     if (!existing) {
       return
     }
@@ -289,16 +303,12 @@ export class ManifestWorkerRecorder {
       return undefined
     }
     this.current = undefined
-    if (draft.scope === 'spec') {
-      closeSpecEntry(this.context.runId, this.cid, draft.id)
-    }
     if (draft.captureStartedAt) {
       draft.captureStoppedAt = new Date().toISOString()
     }
     const result = combineResults(draft.cumulativeResult, options.result)
     const entry = await this.buildEntry(draft, options, result)
     this.completedEntries.set(entry.id, entry)
-    this.lastCompletedEntryId = entry.id
     await this.journal.append({ type: 'entry', entry })
     return entry.id
   }
@@ -378,7 +388,7 @@ export class ManifestWorkerRecorder {
         ...(outcome.reason ? { reason: outcome.reason } : {}),
       },
       processing: {
-        timing: 'after-worker',
+        timing: existing.processing.timing,
         outcome: outcome.processingOutcome ?? 'completed',
         ...(outcome.processingOperation
           ? { operation: outcome.processingOperation }
@@ -443,10 +453,7 @@ export class ManifestWorkerRecorder {
         ...(options.reason ? { reason: options.reason } : {}),
       },
       processing: {
-        timing:
-          options.processingOutcome === 'pending'
-            ? 'after-worker'
-            : 'after-test',
+        timing: this.processingTiming,
         outcome: options.processingOutcome ?? 'not-required',
         ...(options.processingOperation
           ? { operation: options.processingOperation }

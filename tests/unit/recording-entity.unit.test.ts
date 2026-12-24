@@ -79,6 +79,62 @@ describe('recording entity normalization', () => {
     expect(entity.slugMetadata.testNameToken).toBe('customer_retries_checkout')
   })
 
+  it('keeps pickle metadata alongside a distinct custom World', () => {
+    const pickle = {
+      id: 'a',
+      name: 'checkout',
+      tags: [{ name: '@Secret' }],
+      uri: 'tests/a.feature',
+    }
+    class CustomWorld {
+      tags = ['@custom']
+      _currentRetry = 2
+    }
+    const entity = normalizeScenarioEntity(
+      { pickle },
+      new CustomWorld(),
+      'test',
+    )
+    expect(entity).toMatchObject({
+      specPath: pickle.uri,
+      manifestTest: { file: pickle.uri },
+      tags: ['@secret', '@custom'],
+      frameworkEntityId: 'a',
+      explicitFrameworkRetry: 2,
+    })
+  })
+
+  it.each([
+    ['SKIPPED', true, true, 'skipped'],
+    ['PENDING', false, false, 'skipped'],
+    ['PENDING', false, true, 'failed'],
+    ['FAILED', false, false, 'failed'],
+  ] as const)(
+    'maps %s (passed %s, strict %s) to %s',
+    (status, passed, strict, expected) => {
+      expect(
+        normalizeScenarioOutcome(
+          { passed } as Frameworks.PickleResult,
+          status,
+          { strict },
+        ).manifestResult,
+      ).toBe(expected)
+    },
+  )
+
+  it.each([undefined, {}])(
+    'fails pending scenarios when Cucumber strictness is omitted (%j)',
+    (options) => {
+      expect(
+        normalizeScenarioOutcome(
+          { passed: false } as Frameworks.PickleResult,
+          'PENDING',
+          options,
+        ),
+      ).toEqual({ manifestResult: 'failed', passed: false })
+    },
+  )
+
   it('uses the world as Cucumber context only when WDIO omits context', () => {
     const world = {
       pickle: {
