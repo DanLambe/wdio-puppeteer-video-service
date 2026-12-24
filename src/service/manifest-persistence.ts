@@ -143,11 +143,14 @@ const acquireManifestLock = async (
   while (systemClock.now() < deadline) {
     let lease: OwnedFileLease | undefined
     try {
-      lease = await tryAcquireOwnedFileLease({
-        filePath: lockPath,
-        invalidStaleMs: MANIFEST_LOCK_STALE_MS,
-        payload: { resource: 'manifest-aggregation' },
-      })
+      lease = await tryAcquireOwnedFileLease(
+        {
+          filePath: lockPath,
+          invalidStaleMs: MANIFEST_LOCK_STALE_MS,
+          payload: { resource: 'manifest-aggregation' },
+        },
+        { process: { ...nodeProcess, startedAt: performance.timeOrigin } },
+      )
       transientFailure = undefined
     } catch (error) {
       // A sharing violation or descriptor shortage is contention, not a fault.

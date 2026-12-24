@@ -78,6 +78,7 @@ const createHarness = (
     log: ServiceLogger,
   ) => RecordingControllerOptions['captureEngine'],
   scheduler?: RecordingSlotScheduler,
+  isSessionShuttingDown = () => false,
 ): ControllerHarness => {
   const resolved = resolveServiceConfiguration(serviceOptions, 'linux')
   const session = new CaptureSession()
@@ -156,6 +157,7 @@ const createHarness = (
     captureSession: session,
     ffmpegRuntime,
     getManifestRecorder: () => undefined,
+    isSessionShuttingDown,
     log,
     maxSlugLength: resolved.maxSlugLength,
     media,
@@ -530,7 +532,7 @@ describe('RecordingController', () => {
           operationOrder.push('serialized')
         })
         await operations.stopRecording()
-        await operations.startRecording()
+        await operations.startRecording('tab-closed', 'tab-b')
       },
     )
 
@@ -540,6 +542,108 @@ describe('RecordingController', () => {
     expect(operationOrder).toEqual(['serialized'])
     expect(harness.captureEngine.beforeWindowCommand).toHaveBeenCalledOnce()
     expect(harness.captureEngine.afterWindowCommand).toHaveBeenCalledOnce()
+  })
+
+  it.each(['switchWindow', 'newWindow', 'closeWindow', 'switchToWindow'])(
+    'records Classic gaps and reuses an unstarted part after %s',
+    async (command) => {
+      await withTempDir(async (outputDir) => {
+        const options = { outputDir, failurePolicy: 'error' as const }
+        const { session, controller, captureEngine } = createHarness(
+          options,
+          createRealCaptureEngine(options),
+        )
+        session.setBrowser({
+          getWindowHandle: async () => 'tab-b',
+          getWindowHandles: async () => ['tab-b'],
+        } as unknown as Browser)
+        session.beginRecording('classic')
+        const file = path.join(outputDir, 'classic_part1.webm')
+        await fs.writeFile(file, 'prior media')
+        attachControlledCapture(session, file, undefined)
+        const start = vi
+          .spyOn(captureEngine, 'startCapture')
+          .mockResolvedValueOnce({ started: false })
+          .mockRejectedValueOnce(new Error('restart failed'))
+        await controller.beforeWindowCommand(command)
+        await controller.afterWindowCommand(command)
+        expect(session.currentSegment).toBe(2)
+        await expect(controller.afterWindowCommand(command)).rejects.toThrow(
+          'restart failed',
+        )
+        expect(session.currentSegment).toBe(2)
+        expect(start).toHaveBeenCalledTimes(2)
+        const result = await controller.finalizeMedia(false, true)
+        expect(result.captureFailure).toContain('tab-b')
+        expect(result.paths).toEqual([file])
+      })
+    },
+  )
+
+  it('passes a rejected Classic close through to the resumed segment', async () => {
+    const { session, controller, captureEngine } = createHarness(
+      {},
+      createRealCaptureEngine({}),
+    )
+    session.setBrowser({
+      getWindowHandle: async () => 'tab-a',
+      getWindowHandles: async () => ['tab-a'],
+    } as unknown as Browser)
+    session.beginRecording('classic')
+    const start = vi
+      .spyOn(captureEngine, 'startCapture')
+      .mockResolvedValue({ started: true })
+    await controller.afterWindowCommand('closeWindow', 'close-failed')
+    expect(start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ target: { reason: 'close-failed' } }),
+    )
+  })
+
+  it('keeps an attached Classic capture if startup reports a later error', async () => {
+    await withTempDir(async (outputDir) => {
+      const harness = createHarness({ outputDir, failurePolicy: 'error' })
+      harness.session.setBrowser({} as Browser)
+      harness.session.beginRecording('attached')
+      harness.startCapture.mockImplementationOnce(async () => {
+        const file = path.join(outputDir, 'attached_part1.webm')
+        await fs.writeFile(file, 'recording')
+        attachControlledCapture(harness.session, file, undefined)
+        throw new Error('after attach')
+      })
+      vi.mocked(harness.captureEngine.afterWindowCommand).mockImplementation(
+        async (_command, operations) =>
+          operations.startRecording('switch-to-window', 'tab-b'),
+      )
+      await expect(
+        harness.controller.afterWindowCommand('switchWindow'),
+      ).rejects.toThrow('after attach')
+      expect(harness.session.hasCapture).toBe(true)
+      expect(
+        (await harness.controller.finalizeMedia(false, true)).captureFailure,
+      ).toBeUndefined()
+    })
+  })
+
+  it('does not report a Classic gap when shutdown starts during restart', async () => {
+    let shuttingDown = false
+    const harness = createHarness({}, undefined, undefined, () => shuttingDown)
+    harness.session.setBrowser({} as Browser)
+    harness.session.beginRecording('closing')
+    harness.startCapture.mockImplementationOnce(async () => {
+      shuttingDown = true
+      return { started: false }
+    })
+    vi.mocked(harness.captureEngine.afterWindowCommand).mockImplementation(
+      async (_command, operations) => {
+        await operations.startRecording('switch-to-window', 'tab-b')
+        await operations.startRecording('switch-to-window', 'tab-b')
+      },
+    )
+    await harness.controller.afterWindowCommand('switchWindow')
+    expect(harness.startCapture).toHaveBeenCalledOnce()
+    expect(
+      (await harness.controller.finalizeMedia(false, true)).captureFailure,
+    ).toBeUndefined()
   })
 
   it('keeps an already initialized recording entity active', async () => {
@@ -759,6 +863,27 @@ describe('RecordingController', () => {
     await expect(first).rejects.toBe(failure)
     await expect(second).resolves.toBeUndefined()
     expect(seenTasks).toEqual(['first', 'second'])
+  })
+
+  it('refuses live reservation if the resolved root becomes a link', async () => {
+    await withTempDir(async (base) => {
+      const outputDir = path.join(base, 'video')
+      const peer = path.join(base, 'peer')
+      await fs.mkdir(outputDir)
+      await fs.mkdir(peer)
+      const harness = createHarness({ outputDir, failurePolicy: 'error' })
+      harness.session.setBrowser({} as Browser)
+      harness.startCapture.mockImplementation(async ({ createOutput }) => {
+        await fs.rmdir(outputDir)
+        await fs.symlink(peer, outputDir, 'junction')
+        await createOutput()
+        return { started: false }
+      })
+      await expect(
+        harness.controller.startForMetadata(METADATA, 0),
+      ).rejects.toThrow('not a plain directory')
+      expect(await fs.readdir(peer)).toEqual([])
+    })
   })
 
   it('builds a session-aware unique slug and reserves collision-safe output', async () => {
@@ -1523,6 +1648,7 @@ describe('RecordingController', () => {
         const finalized = await harness.controller.finalizeMedia(true, true)
         expect(finalized.captureFailure).toBeUndefined()
         expect(finalized.processingFailure).toMatchObject({
+          incomplete: true,
           operation: 'merge',
           ...(failurePolicy === 'warn' ? { warnOnly: true } : {}),
         })

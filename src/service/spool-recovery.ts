@@ -287,6 +287,7 @@ const resolveRunDirectory = async (
   const present = await arePlainDirectories(
     [path.dirname(root), runDirectory],
     (directory) => `${LOG_PREFIX} Refusing to recover ${directory}`,
+    'configured-output',
   )
   return present ? runDirectory : undefined
 }

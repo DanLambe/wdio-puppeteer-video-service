@@ -1,4 +1,8 @@
-import { isSafeGlobalSlotRunId } from './global-slot-directory.js'
+import path from 'node:path'
+import {
+  isSafeGlobalSlotRunId,
+  type RunDirectories,
+} from './global-slot-directory.js'
 
 export const LAUNCHER_WORKER_CONFIG_KEY =
   'wdioPuppeteerVideoServiceLauncherWorker' as const
@@ -6,6 +10,7 @@ export const LAUNCHER_WORKER_CONFIG_KEY =
 const LAUNCHER_WORKER_CONTEXT_VERSION = 2 as const
 
 export interface LauncherWorkerContext {
+  directories?: RunDirectories
   initialized: true
   manifestContextAvailable: boolean
   runId: string
@@ -20,12 +25,14 @@ export const assignLauncherWorkerContext = (
   config: object,
   manifestContextAvailable: boolean,
   runId: string,
+  directories?: RunDirectories,
 ): void => {
   if (!isSafeGlobalSlotRunId(runId)) {
     throw createLauncherRegistrationError('malformed')
   }
   Object.assign(config, {
     [LAUNCHER_WORKER_CONFIG_KEY]: {
+      ...(directories ? { directories } : {}),
       initialized: true,
       manifestContextAvailable,
       runId,
@@ -51,6 +58,12 @@ export const inspectLauncherWorkerContext = (
 
   const context = value as Partial<LauncherWorkerContext>
   if (
+    (context.directories !== undefined &&
+      (typeof context.directories?.outputDir !== 'string' ||
+        !path.isAbsolute(context.directories.outputDir) ||
+        (context.directories.lockDir !== undefined &&
+          (typeof context.directories.lockDir !== 'string' ||
+            !path.isAbsolute(context.directories.lockDir))))) ||
     context.initialized !== true ||
     typeof context.manifestContextAvailable !== 'boolean' ||
     typeof context.runId !== 'string' ||

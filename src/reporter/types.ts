@@ -65,6 +65,8 @@ export interface ReporterFragmentV1 {
   startedAt: string
   completedAt: string
   outcomes: ReporterTestOutcome[]
+  /** Failed teardown hooks are diagnostics, separate from test outcomes. */
+  hookFailures?: string[]
   /**
    * Why the service never records this worker's browser, such as Firefox or
    * a multiremote session. Its outcomes have no manifest entries by design.
@@ -74,6 +76,7 @@ export interface ReporterFragmentV1 {
 
 export interface ReporterDiagnostic {
   code:
+    | 'failed-hook'
     | 'invalid-reporter-fragment'
     | 'missing-manifest'
     | 'invalid-manifest'

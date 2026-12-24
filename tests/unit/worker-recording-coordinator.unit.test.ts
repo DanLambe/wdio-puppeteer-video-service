@@ -887,6 +887,7 @@ describe('worker recording coordinator', () => {
     const harness = createHarness(
       {
         failurePolicy: 'warn',
+        recording: { retain: 'all' },
         processing: { merge: { enabled: true } },
       },
       {
@@ -911,7 +912,7 @@ describe('worker recording coordinator', () => {
     ).resolves.toBeUndefined()
 
     expect(harness.manifest.completed.at(-1)).toMatchObject({
-      decision: 'failed',
+      decision: 'recorded',
       paths: ['part1.webm'],
       processingOperation: 'merge',
       processingOutcome: 'failed',
@@ -952,7 +953,7 @@ describe('worker recording coordinator', () => {
     ).rejects.toBe(mergeError)
 
     expect(harness.manifest.completed.at(-1)).toEqual({
-      decision: 'failed',
+      decision: 'recorded',
       paths: ['part1.webm'],
       processingOperation: 'merge',
       processingOutcome: 'failed',

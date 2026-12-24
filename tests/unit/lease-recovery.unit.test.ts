@@ -43,6 +43,84 @@ describe('owned file lease recovery interleavings', () => {
   })
 
   it.each([
+    ['legacy', { pid: 123, createdAt: 1 }, 12000],
+    [
+      'updated',
+      {
+        pid: 123,
+        schemaVersion: 1,
+        ownerToken: token,
+        createdAt: 1,
+        updatedAt: 11000,
+      },
+      12000,
+    ],
+    [
+      'clock rollback',
+      {
+        pid: 123,
+        schemaVersion: 1,
+        ownerToken: token,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      9900,
+    ],
+    [
+      'current launch',
+      {
+        pid: 123,
+        schemaVersion: 1,
+        ownerToken: token,
+        createdAt: 9999,
+        updatedAt: 9999,
+      },
+      12000,
+    ],
+  ] as const)(
+    'preserves a same-PID lease with uncertain ownership (%s)',
+    async (_, metadata, now) => {
+      const original = JSON.stringify(metadata)
+      await fs.writeFile(options.filePath, original)
+      await expect(
+        cleanupStaleOwnedFileLease(options, {
+          process: { ...owner, startedAt: 10000 },
+          clock: { ...systemClock, now: () => now },
+        }),
+      ).resolves.toBe(false)
+      expect(await fs.readFile(options.filePath, 'utf8')).toBe(original)
+    },
+  )
+
+  it.each([
+    [123, 1, true],
+    [123, 9999, false],
+    [123, 10500, false],
+    [123, undefined, false],
+    [124, 1, false],
+  ] as const)(
+    'checks PID %i and start time against guard creation %s',
+    async (pid, createdAt, expected) => {
+      await fs.mkdir(guard)
+      await fs.writeFile(
+        path.join(guard, token),
+        JSON.stringify({ schemaVersion: 1, ownerToken: token, pid, createdAt }),
+      )
+      const process = {
+        ...owner,
+        startedAt: 10000,
+        isAlive: (candidate: number) => candidate !== 12345,
+      }
+      await expect(
+        cleanupStaleOwnedFileLease(options, { process }),
+      ).resolves.toBe(expected)
+      if (!expected) {
+        expect(await fs.readdir(guard)).toEqual([token])
+      }
+    },
+  )
+
+  it.each([
     'contended',
     'zero inode',
     'unlink failure',

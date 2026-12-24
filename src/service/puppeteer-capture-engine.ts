@@ -23,6 +23,10 @@ import {
 import { isFfmpegCloseUnconfirmed } from './ffmpeg-outcome.js'
 import { removeFileWithRetry } from './file-removal.js'
 import type { ScreencastSpool } from './frame-sink.js'
+import {
+  arePlainDirectories,
+  checkRecordingDirectory,
+} from './global-slot-directory.js'
 import { runInternal } from './internal-operation.js'
 import type { ServiceLogger } from './logging.js'
 import { describeError } from './normalization.js'
@@ -107,9 +111,11 @@ export interface CaptureResetResult {
   }
 }
 
+export type ClassicCloseReason = 'tab-closed' | 'close-failed'
+
 export interface CaptureWindowOperations {
   runSerialized(task: () => Promise<void>): Promise<void>
-  startRecording(reason?: SegmentTabReason): Promise<boolean>
+  startRecording(reason: SegmentTabReason, handle: string): Promise<void>
   stopRecording(): Promise<void>
 }
 
@@ -446,7 +452,13 @@ export class PuppeteerCaptureEngine {
       if (spoolPath === undefined) {
         pendingRecordingPath = output.recordingPath
       } else {
-        await this.fileSystem.mkdir(path.dirname(spoolPath))
+        const spoolDir = path.dirname(spoolPath)
+        await arePlainDirectories(
+          [path.dirname(output.recordingPath), spoolDir],
+          (unsafe) =>
+            `[WdioPuppeteerVideoService] Refusing to spool frames in ${unsafe}`,
+        )
+        await this.fileSystem.mkdir(spoolDir)
       }
       // FFmpeg reads a name that starts with `-` as an option, and one with a
       // colon as a protocol. An absolute path is neither.
@@ -545,7 +557,10 @@ export class PuppeteerCaptureEngine {
           description,
         )
       },
-      reserveOutput: (planned) => this.reserveOutput(planned),
+      reserveOutput: async (planned) => {
+        await checkRecordingDirectory(planned)
+        return this.reserveOutput(planned)
+      },
       warn: (message) => {
         this.log('warn', message)
       },
@@ -761,6 +776,7 @@ export class PuppeteerCaptureEngine {
   async afterWindowCommand(
     commandName: string,
     operations: CaptureWindowOperations,
+    closeReason: ClassicCloseReason = 'tab-closed',
   ): Promise<void> {
     if (!WINDOW_SEGMENT_COMMANDS.has(commandName)) {
       return
@@ -771,7 +787,7 @@ export class PuppeteerCaptureEngine {
         return
       }
       if (commandName === 'closeWindow') {
-        await this.startAfterWindowClose(browser, operations)
+        await this.startAfterWindowClose(browser, operations, closeReason)
         return
       }
       await this.switchWindowSegment(browser, operations)
@@ -964,20 +980,20 @@ export class PuppeteerCaptureEngine {
   private async startAfterWindowClose(
     browser: Browser,
     operations: CaptureWindowOperations,
+    reason: ClassicCloseReason,
   ): Promise<void> {
     // WDIO may already have switched and resumed capture while closing a tab.
     if (this.session.hasCapture) {
       return
     }
+    this.session.setWindowHandle(undefined)
+    // A surviving tab can close or change while WebDriver settles the switch.
+    await this.clock.delay(SEGMENT_SWITCH_DELAY_MS)
     const handle = await browser.getWindowHandle().catch(() => undefined)
     const handles = await browser.getWindowHandles().catch((): string[] => [])
-    this.session.setWindowHandle(undefined)
-    if (!handle || !handles.includes(handle)) {
-      return
+    if (handle && handles.includes(handle)) {
+      await operations.startRecording(reason, handle)
     }
-    this.session.advanceSegment()
-    await this.clock.delay(SEGMENT_SWITCH_DELAY_MS)
-    await operations.startRecording('tab-closed')
   }
 
   private async switchWindowSegment(
@@ -992,8 +1008,7 @@ export class PuppeteerCaptureEngine {
       return
     }
     await operations.stopRecording()
-    this.session.advanceSegment()
-    await operations.startRecording('switch-to-window')
+    await operations.startRecording('switch-to-window', handle)
   }
 
   /** WDIO's current window, which in a BiDi session is its context id. */

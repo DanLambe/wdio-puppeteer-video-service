@@ -1574,6 +1574,52 @@ describe('manifest tab provenance', () => {
     expect(completed.processing.outcome).toBe('completed')
   })
 
+  it('upgrades a processing failure when a later task loses its input', async () => {
+    const outputDir = await createTempDir()
+    const { context, recorder } = await createRecorder(outputDir)
+    const paths = await writeMedia(outputDir, ['t_part1.webm', 't_part2.webm'])
+    const entryId = await recorder.beginEntity({
+      scope: 'test',
+      specPaths: ['tabs.ts'],
+    })
+    await recorder.completeCurrent({
+      decision: 'recorded',
+      result: 'passed',
+      paths,
+      processingOutcome: 'pending',
+      processingOperation: 'transcode',
+    })
+    await recorder.completeDeferred(entryId, {
+      decision: 'recorded',
+      paths: paths.slice(0, 1),
+      replaces: paths.slice(0, 1),
+      reason: 'deferred-transcode-failed-original-preserved',
+      processingOutcome: 'failed',
+      processingOperation: 'transcode',
+    })
+    await fs.unlink(path.join(outputDir, 't_part2.webm'))
+    await recorder.completeDeferred(entryId, {
+      decision: 'failed',
+      paths: [],
+      replaces: paths.slice(1),
+      reason: 'deferred-transcode-input-missing',
+      processingOutcome: 'failed',
+      processingOperation: 'transcode',
+    })
+    await recorder.flush()
+    const { capture, processing } = firstEntry(
+      await aggregateManifestRun(context, 0),
+    )
+    expect(capture.decision).toBe('failed')
+    expect(capture.segments.map((segment) => segment.path)).toEqual([
+      't_part1.webm',
+    ])
+    expect(processing).toMatchObject({
+      outcome: 'failed',
+      reason: 'deferred-transcode-input-missing',
+    })
+  })
+
   it('keeps every segment when each finishes deferred processing separately', async () => {
     const outputDir = await createTempDir()
     const { context, recorder } = await createRecorder(outputDir)

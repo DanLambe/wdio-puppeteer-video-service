@@ -23,6 +23,70 @@ export const isSafeGlobalSlotRunId = (runId: string): boolean => {
   return RUN_ID_PATTERN.test(runId)
 }
 
+export type OutputRootKind = 'plain' | 'configured-output'
+
+export interface RunDirectories {
+  readonly outputDir: string
+  readonly lockDir?: string
+}
+
+/** Resolve only the configured root. A missing directory is created later. */
+export const resolveConfiguredDirectory = async (
+  directory: string,
+): Promise<string> => {
+  const absolute = path.resolve(directory)
+  try {
+    return await fs.realpath(absolute)
+  } catch (error) {
+    // Some volumes cannot canonicalize ordinary directories. Resolve from
+    // the closest usable ancestor, checking each unresolved step with lstat.
+    const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
+    const stats = await statIfPresent(absolute, false)
+    if (missing && stats?.isSymbolicLink()) {
+      throw new TypeError(
+        `[WdioPuppeteerVideoService] The configured directory link target does not exist: ${absolute}`,
+        { cause: error },
+      )
+    }
+    if ((stats && !stats.isDirectory()) || (!stats && !missing)) {
+      throw error
+    }
+    const parent = path.dirname(absolute)
+    if (parent === absolute) {
+      return absolute
+    }
+    return path.join(
+      await resolveConfiguredDirectory(parent),
+      path.basename(absolute),
+    )
+  }
+}
+
+/** Keep paths below outputDir lexical so junction checks still see every step. */
+export const resolveRunDirectories = async (
+  configured: string,
+  lockDir?: string,
+  resolveExternalLock: (
+    directory: string,
+  ) => Promise<string | undefined> = resolveConfiguredDirectory,
+): Promise<RunDirectories> => {
+  const outputDir = await resolveConfiguredDirectory(configured)
+  if (!lockDir) {
+    return { outputDir }
+  }
+  const relative = path.relative(configured, lockDir)
+  if (!isOutside(relative)) {
+    return { outputDir, lockDir: path.join(outputDir, relative) }
+  }
+  // An absolute pool can also name a child of the physical target directly.
+  if (!isOutside(path.relative(outputDir, lockDir))) {
+    return { outputDir, lockDir: path.resolve(lockDir) }
+  }
+  // A warning about a separate lock pool must not discard the pinned output.
+  const external = await resolveExternalLock(lockDir)
+  return external ? { outputDir, lockDir: external } : { outputDir }
+}
+
 /** Whether `directory` is, once resolved, a direct child of `root`. */
 export const isDirectChildDirectory = (
   root: string,
@@ -37,13 +101,14 @@ const isOutside = (relative: string): boolean =>
 /**
  * Check the configured root and each step down to the last directory. An
  * lstat of only the leaf would follow a junction higher up the tree. `false`
- * at the first that is missing. One that is a link, a junction or a file is
- * refused with a `TypeError`, since a link could lead anywhere; `refusal`
- * describes the refused operation for the message.
+ * at the first missing directory. Only a caller handling a raw configured
+ * output path can follow the first link. Pinned roots and all descendants
+ * must be ordinary directories.
  */
 export const arePlainDirectories = async (
   directories: readonly string[],
   refusal: (directory: string) => string,
+  rootKind: OutputRootKind = 'plain',
 ): Promise<boolean> => {
   const steps: string[] = []
   for (const directory of directories) {
@@ -67,7 +132,9 @@ export const arePlainDirectories = async (
     }
   }
   for (const directory of steps) {
-    const stats = await lstatIfPresent(directory)
+    const followRoot =
+      rootKind === 'configured-output' && directory === steps[0]
+    const stats = await statIfPresent(directory, followRoot)
     if (stats === undefined) {
       return false
     }
@@ -78,12 +145,22 @@ export const arePlainDirectories = async (
   return true
 }
 
+/** Recheck the pinned root before a live or deferred recording writes to it. */
+export const checkRecordingDirectory = (
+  plannedPath: string,
+): Promise<boolean> =>
+  arePlainDirectories(
+    [path.dirname(plannedPath)],
+    (unsafe) => `[WdioPuppeteerVideoService] Refusing to record in ${unsafe}`,
+  )
+
 /** Explicit lock pools may live outside outputDir. For a pool inside it,
  * also check any intermediate directories from outputDir to the pool. */
 export const checkGlobalSlotDirectories = (
   outputDir: string | undefined,
   lockDir: string | undefined,
   directory: string,
+  rootKind: OutputRootKind = 'configured-output',
 ): Promise<boolean> => {
   const output = outputDir || DEFAULT_OUTPUT_DIR
   const root = resolveGlobalRecordingLockDir(output, lockDir)
@@ -92,14 +169,16 @@ export const checkGlobalSlotDirectories = (
     external ? [root, directory] : [output, root, directory],
     (unsafe) =>
       `[WdioPuppeteerVideoService] Refusing to access global slots in ${unsafe}`,
+    external ? 'plain' : rootKind,
   )
 }
 
-const lstatIfPresent = async (
+const statIfPresent = async (
   filePath: string,
+  followRoot: boolean,
 ): Promise<Awaited<ReturnType<typeof fs.lstat>> | undefined> => {
   try {
-    return await fs.lstat(filePath)
+    return await (followRoot ? fs.stat(filePath) : fs.lstat(filePath))
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return undefined

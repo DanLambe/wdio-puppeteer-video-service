@@ -1525,6 +1525,22 @@ describe('screencast recorder frame timing', () => {
       stderrError: true,
     })
   })
+  it('filters a loader warning from both live encoder exit checks', async () => {
+    const run = await startRecorder()
+    run.child.stderr?.emit(
+      'data',
+      Buffer.from(
+        'ffmpeg: /opt/lib.so: no version information available (required by ffmpeg)\n',
+      ),
+    )
+    await run.recorder.stop({ tailFrame: false })
+    expect(run.recorder.ffmpegResult).toEqual({
+      code: 0,
+      diagnostic: '',
+      signal: null,
+    })
+  })
+
   it('decodes a character split across FFmpeg error chunks', async () => {
     const harness = await startRecorder()
     const stderr = harness.child.stderr as PassThrough

@@ -208,7 +208,10 @@ Top-level options:
 - `outputDir` (default `'videos'`) sets the artifact directory. The service
   and reporter trim surrounding whitespace. The service checks each directory
   name against a limit of 255 UTF-16 code units on Windows or 255 UTF-8 bytes
-  on other platforms.
+  on other platforms. An existing `outputDir` or external `concurrency.lockDir`
+  can be a symlink or Windows junction. The launcher resolves the target at
+  startup and shares it with workers. Use plain directories beneath it,
+  including for custom lock paths inside `outputDir`.
 - `profile` (`'default' | 'parallel' | 'ci'`, default `'default'`): grouped preset. Explicit values always win.
 - `logLevel` (`'trace' | 'debug' | 'info' | 'warn' | 'error' | 'silent'`): inherits WDIO when omitted, with a `'warn'` fallback.
 - `failurePolicy` (`'warn' | 'error'`, default `'warn'`): recording, post-processing, manifest, report, and integration failures warn or throw only after applicable cleanup finishes and recoverable source media is preserved.
@@ -328,9 +331,10 @@ Unknown integrations are rejected instead of being silently ignored.
 - `attempts: 'retries'` skips first-attempt capture.
 - `retain: 'retries'` keeps retry-attempt artifacts, including a retry that passes.
 - `retain: 'all'` keeps every captured artifact.
-- A discarded entity's final raw capture is deleted before optional transcode or
-  merge work. A segment closed earlier by a window change is processed normally
-  because the entity's final result is not yet known.
+- A window change closes the current segment and holds it until the test or
+  spec recording ends. Discarded recordings skip optional transcodes and
+  merges. For retained recordings, `processing.timing` determines whether
+  those operations run at finalization or at worker shutdown.
 - Retry context is passed from the launcher to each worker through WDIO's
   configuration boundary; no retry-state files are written to the artifact
   directory.
@@ -643,6 +647,12 @@ actually queued or performed. A successful merge followed by an MP4 transcode
 reports `merge`. If the transcode fails, it reports `transcode`. A pending
 outcome indicates deferred work still outstanding.
 
+Check both `capture.decision` and `processing.outcome`. If a merge or
+transcode fails but the complete recording survives, the capture stays
+`recorded` and processing is `failed`. An incomplete recording or a missing,
+empty or unreadable required part leaves the capture `failed`, even when
+some segments survive. Both processing timings use these rules.
+
 Invalid journal updates to tool versions produce diagnostics. An invalid run
 (such as a negative exit code) prevents publication and leaves the previous
 manifest and worker journals in place. A journal cleanup warning after
@@ -688,14 +698,19 @@ merged. The default
 fail the test. With `'error'`, the failure is raised after manifest
 finalization and recording cleanup.
 
-In a WebDriver BiDi session, a tab the test drives but whose recording cannot
-start is a gap in the recording, reported the same way. A tab gets at most two
+In both Classic and WebDriver BiDi sessions, a tab the test drives but whose
+recording cannot start is a gap in the recording, reported the same way.
+In BiDi, a tab gets at most two
 consecutive attempts to start recording. Switching to another tab and back does
 not reset that count; a recording that starts does, as does the next test. While the
 test drives a tab that cannot be recorded, no other tab is filmed in its place.
 Segments recorded before and after the gap are kept, and a later successful
 segment does not clear the failure. A `switchToWindow` the browser rejects is
 not a gap, because the test never left its window.
+In a Classic session, `switchWindow` with a URL, title or window name visits
+each tab until one matches. A tab it passes through counts as driven, so a
+failed start there is a gap even if the matching tab records normally. Pass a
+window handle to switch directly.
 
 WebdriverIO's `parallelMode` (`mochaOpts` or `cucumberOpts`, with
 `'wdio:experimentalBiDiCommands': true`) runs a spec file's tests at the same
@@ -769,6 +784,10 @@ with more than 20 video players, each loads only when played. The summary
 counts shared files once. When a recording used more than one segment, each video is
 labelled with its tab, such as "Tab 2 · test command". A merged video lists its
 tab sequence, such as "Tabs 1 → 2 → 1".
+
+Failed Mocha `afterEach` and `after` hooks appear in the report diagnostics.
+They leave individual test results and video associations intact. Error
+details and search text omit terminal colors.
 
 Each outcome uses its worker's recording ID. A skipped test whose recording
 hook never ran has no video, even when another test has the same title.

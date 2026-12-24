@@ -9,6 +9,12 @@ import {
   type LauncherCompositionRoot,
 } from './composition.js'
 import {
+  arePlainDirectories,
+  type RunDirectories,
+  resolveConfiguredDirectory,
+  resolveRunDirectories,
+} from './global-slot-directory.js'
+import {
   assignLauncherWorkerContext,
   createLauncherRegistrationError,
 } from './launcher-context.js'
@@ -28,6 +34,7 @@ export class LauncherRuntime {
   private readonly _logLevel: LogLevel
   private readonly _specRetryAttempts = new Map<string, number>()
   private _manifestRunContext: ManifestRunContext | undefined
+  private _directories: RunDirectories | undefined
   private _prepared = false
   private _runId: string | undefined
 
@@ -55,19 +62,45 @@ export class LauncherRuntime {
     const runId = this._composition.uuid()
     this._runId = runId
     try {
-      this._manifestRunContext = await this._runManifestTask(
-        'initialize manifest journaling',
+      const { outputDir, concurrency, failurePolicy } = this._options
+      const resolveExternalLock =
+        failurePolicy === 'warn'
+          ? (directory: string) =>
+              this._runManifestTask('resolve the global slot directory', () =>
+                resolveConfiguredDirectory(directory),
+              )
+          : undefined
+      const directories = await this._runManifestTask(
+        'resolve configured directories',
         () =>
-          this._composition.createManifestRunContext(
-            this._options.outputDir,
-            runId,
+          resolveRunDirectories(
+            outputDir,
+            concurrency.lockDir,
+            resolveExternalLock,
           ),
       )
+      this._directories = directories
+      this._manifestRunContext = directories
+        ? await this._runManifestTask('initialize manifest journaling', () =>
+            this._composition.createManifestRunContext(
+              directories.outputDir,
+              runId,
+              'plain',
+            ),
+          )
+        : undefined
       this._prepared = true
     } catch (error) {
-      this._runId = undefined
+      this._clearRun()
       throw error
     }
+  }
+
+  private _clearRun(): void {
+    this._directories = undefined
+    this._manifestRunContext = undefined
+    this._runId = undefined
+    this._prepared = false
   }
 
   onWorkerStart(
@@ -85,6 +118,7 @@ export class LauncherRuntime {
       args,
       this._manifestRunContext !== undefined,
       runId,
+      this._directories,
     )
     if (this._manifestRunContext) {
       assignManifestRunContext(args, this._manifestRunContext)
@@ -114,9 +148,10 @@ export class LauncherRuntime {
 
   async onComplete(exitCode = 0): Promise<void> {
     this._specRetryAttempts.clear()
-    this._prepared = false
     const runId = this._runId
     const manifestRunContext = this._manifestRunContext
+    const directories = this._directories
+    this._clearRun()
     // The first error raised is the one thrown: later steps still run, and a
     // failure of theirs is logged but never replaces it.
     let failure: { readonly error: unknown } | undefined
@@ -127,15 +162,13 @@ export class LauncherRuntime {
     } catch (error) {
       failure = { error }
     }
-    this._manifestRunContext = undefined
-    this._runId = undefined
-    if (runId) {
+    if (runId && directories) {
       try {
-        await this._recoverSpools(runId)
+        await this._recoverSpools(runId, directories.outputDir)
       } catch (error) {
         failure ??= { error }
       }
-      await this._cleanupGlobalSlots(runId)
+      await this._cleanupGlobalSlots(runId, directories)
     }
     if (failure) {
       throw failure.error
@@ -168,6 +201,7 @@ export class LauncherRuntime {
       () =>
         this._composition.generateVideoReportForRun({
           outputDir: manifestRunContext.outputDir,
+          rootKind: 'plain',
           runId: manifestRunContext.runId,
           manifest,
         }),
@@ -188,6 +222,7 @@ export class LauncherRuntime {
       await this._composition.removeReporterFragments(
         manifestRunContext.outputDir,
         manifestRunContext.runId,
+        'plain',
       )
     } catch (error) {
       this._log(
@@ -197,25 +232,41 @@ export class LauncherRuntime {
     }
   }
 
-  private async _recoverSpools(runId: string): Promise<void> {
-    await this._runManifestTask('recover orphaned frame spools', () =>
-      this._composition.recoverOrphanedSpools({
+  private async _recoverSpools(
+    runId: string,
+    outputDir: string,
+  ): Promise<void> {
+    await this._runManifestTask('recover orphaned frame spools', async () => {
+      await arePlainDirectories(
+        [outputDir],
+        (dir) => `Refusing to recover spools in ${dir}`,
+      )
+      return this._composition.recoverOrphanedSpools({
         log: (level, message, details) => {
           this._log(level, message, details)
         },
-        outputDir: this._options.outputDir,
+        outputDir,
         runId,
-      }),
-    )
+      })
+    })
   }
 
-  private async _cleanupGlobalSlots(runId: string): Promise<void> {
+  private async _cleanupGlobalSlots(
+    runId: string,
+    { outputDir, lockDir }: RunDirectories,
+  ): Promise<void> {
+    // Never clean a pool whose target could not be established at setup.
+    if (this._options.concurrency.lockDir && !lockDir) {
+      return
+    }
     try {
+      await arePlainDirectories(
+        [outputDir],
+        (dir) => `Refusing to clean slots in ${dir}`,
+      )
       await this._composition.cleanupGlobalSlotRunDirectory({
-        ...(this._options.concurrency.lockDir === undefined
-          ? {}
-          : { lockDir: this._options.concurrency.lockDir }),
-        outputDir: this._options.outputDir,
+        ...(lockDir ? { lockDir } : {}),
+        outputDir,
         runId,
       })
     } catch (error) {

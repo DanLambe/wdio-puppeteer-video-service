@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { stripVTControlCharacters } from 'node:util'
 import WDIOReporter, {
+  type HookStats,
   type RunnerStats,
   type SuiteStats,
   type Test,
@@ -45,6 +47,7 @@ interface PendingReporterFragment {
   reportFileName: string
   startedAt: string
   outcomes: ReporterTestOutcome[]
+  hookFailures?: string[]
   notRecordedReason?: string
 }
 
@@ -147,6 +150,32 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     }
   }
 
+  override onHookEnd(hook: HookStats): void {
+    const fragment = this._fragment
+    if (
+      !fragment ||
+      hook.state !== 'failed' ||
+      ('retried' in hook && hook.retried) ||
+      ('failedTestUid' in hook && hook.failedTestUid)
+    ) {
+      return
+    }
+    // WDIO 10.1 supplies Mocha's title without a structured hook kind.
+    const kind = 'hookKind' in hook ? hook.hookKind : undefined
+    const teardown = kind
+      ? kind === 'afterEach' || kind === 'afterAll'
+      : /^"?after(?: each| all|Each|All)?(?:[" ]|$)/u.test(hook.title)
+    if (!teardown) {
+      return
+    }
+    const details = collectErrors(hook)
+      .map(({ message }) => message)
+      .join('\n')
+    const label = [hook.parent, hook.title, details].filter(Boolean).join(' — ')
+    fragment.hookFailures ??= []
+    fragment.hookFailures.push(stripVTControlCharacters(label))
+  }
+
   override onSuiteEnd(suite: SuiteStats): void {
     this._finishScenario(suite)
   }
@@ -167,6 +196,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
       return
     }
     this._fragment = undefined
+    const rootKind = this._manifestEntry ? 'plain' : 'configured-output'
     this._manifestEntry?.dispose()
     this._manifestEntry = undefined
     const completedFragment: ReporterFragmentV1 = {
@@ -174,7 +204,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
       completedAt: new Date().toISOString(),
     }
     this._flushComplete = false
-    void writeReporterFragment(this._outputDir, completedFragment)
+    void writeReporterFragment(this._outputDir, completedFragment, rootKind)
       .catch((error) => {
         this.write(
           `[WdioPuppeteerVideoReporter] Failed to flush reporter fragment: ${describeError(error)}\n`,
@@ -301,11 +331,13 @@ const normalizeTestStatus = (value: string): ReporterTestStatus => {
   return 'unknown'
 }
 
-const collectErrors = (testStats: TestStats): ReporterErrorDetails[] => {
+const collectErrors = (
+  testStats: TestStats | HookStats,
+): ReporterErrorDetails[] => {
   const errors = testStats.errors ?? (testStats.error ? [testStats.error] : [])
   return errors.map((error) => ({
-    message: error.message || String(error),
-    ...(error.stack ? { stack: error.stack } : {}),
+    message: stripVTControlCharacters(error.message || String(error)),
+    ...(error.stack ? { stack: stripVTControlCharacters(error.stack) } : {}),
   }))
 }
 

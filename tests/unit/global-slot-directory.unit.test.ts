@@ -6,7 +6,9 @@ import {
   arePlainDirectories,
   cleanupGlobalSlotRunDirectory,
   isDirectChildDirectory,
+  resolveConfiguredDirectory,
   resolveGlobalSlotRunDirectories,
+  resolveRunDirectories,
 } from '../../src/service/global-slot-directory.js'
 
 describe('global slot run directories', () => {
@@ -61,17 +63,48 @@ describe('global slot run directories', () => {
         parent,
         process.platform === 'win32' ? 'junction' : 'dir',
       )
+      const alias = path.join(directory, 'alias')
+      await fs.symlink(outputDir, alias, 'junction')
       await expect(
         cleanupGlobalSlotRunDirectory({
-          lockDir,
           outputDir,
+          lockDir,
           runId: 'finished',
         }),
       ).rejects.toThrow('not a plain directory')
+      for (const root of [await fs.realpath(outputDir), alias]) {
+        const pool = path.join(root, 'linked', 'slots')
+        const directories = await resolveRunDirectories(alias, pool)
+        await expect(
+          cleanupGlobalSlotRunDirectory({ ...directories, runId: 'finished' }),
+        ).rejects.toThrow('not a plain directory')
+      }
       expect(await fs.readdir(run)).toEqual([])
     } finally {
       await fs.rm(directory, { force: true, recursive: true })
     }
+  })
+
+  it('distinguishes a missing directory from a broken root or ancestor link', async () => {
+    await using temp = await fs.mkdtempDisposable(
+      path.join(os.tmpdir(), 'slot-dangling-'),
+    )
+    const target = path.join(temp.path, 'target')
+    const alias = path.join(temp.path, 'alias')
+    await fs.mkdir(target)
+    await fs.symlink(target, alias, 'junction')
+    const physical = await fs.realpath(target)
+    await expect(
+      resolveConfiguredDirectory(path.join(alias, 'new', 'nested')),
+    ).resolves.toBe(path.join(physical, 'new', 'nested'))
+    await fs.rmdir(target)
+    for (const directory of [alias, path.join(alias, 'new')]) {
+      await expect(resolveConfiguredDirectory(directory)).rejects.toThrow(
+        'link target',
+      )
+    }
+    expect((await fs.lstat(alias)).isSymbolicLink()).toBe(true)
+    expect(await fs.readdir(temp.path)).toEqual(['alias'])
   })
 
   it('rejects an escaped descendant before checking for missing directories', async () => {

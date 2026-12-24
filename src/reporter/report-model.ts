@@ -8,6 +8,10 @@ import type {
   ManifestSegmentArtifact,
   ManifestTab,
 } from '../manifest.js'
+import {
+  arePlainDirectories,
+  resolveConfiguredDirectory,
+} from '../service/global-slot-directory.js'
 import { type ManifestMatch, ManifestMatcher } from './manifest-matcher.js'
 import type {
   ReporterDiagnostic,
@@ -94,6 +98,12 @@ export const createReportModel = async (options: {
   // A worker the service never records has no manifest entries by design.
   const notRecorded = new Map<ReporterTestOutcome, string>()
   for (const fragment of options.fragments) {
+    for (const message of fragment.hookFailures ?? []) {
+      diagnostics.push({
+        code: 'failed-hook',
+        message: `${fragment.cid} — ${message}`,
+      })
+    }
     // A setup failure can prevent the service hook from running. Keep
     // diagnostics for a supported worker missing all expected bindings.
     const observed = fragment.outcomes.some(
@@ -295,7 +305,7 @@ const checkMediaAvailability = async (
     }
   }
   const root = byPath.size
-    ? await fs.realpath(outputDir).catch(() => undefined)
+    ? await resolveConfiguredDirectory(outputDir).catch(() => undefined)
     : undefined
   const pending = byPath.entries()
   await Promise.all(
@@ -324,7 +334,24 @@ const isLocalMedia = async (root: string, file: string): Promise<boolean> => {
     return false
   }
   try {
-    const target = await fs.realpath(path.resolve(root, file))
+    const candidate = path.resolve(root, file)
+    const target = await fs
+      .realpath(candidate)
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') {
+          throw error
+        }
+        return undefined
+      })
+    if (target === undefined) {
+      // Without canonical paths, require ordinary directories all the way
+      // down from the root and a regular file at the leaf.
+      const present = await arePlainDirectories(
+        [root, path.dirname(candidate)],
+        (unsafe) => `Refusing to link report media in ${unsafe}`,
+      )
+      return present && (await fs.lstat(candidate)).isFile()
+    }
     const relative = path.relative(root, target)
     if (
       !relative ||

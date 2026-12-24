@@ -227,8 +227,14 @@ export const createCompletedManifestOptions = (input: {
 }): CompleteManifestEntryOptions => {
   const tabs = input.tabs ? { tabs: input.tabs } : {}
   if (input.processingFailure !== undefined) {
+    const recorded =
+      !input.captureFailed &&
+      input.keepArtifacts &&
+      input.paths.length > 0 &&
+      (input.processingOperation === 'merge' ||
+        input.processingOperation === 'transcode')
     return {
-      decision: 'failed',
+      decision: recorded ? 'recorded' : 'failed',
       result: input.result,
       paths: [...input.paths],
       reason: input.processingFailure,

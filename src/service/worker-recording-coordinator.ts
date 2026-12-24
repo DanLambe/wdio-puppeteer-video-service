@@ -58,12 +58,13 @@ export interface RecordingMediaFinalization {
   readonly paths: readonly string[]
   /**
    * Why processing the kept segments failed. The paths are then the files on
-   * disk, processed or not, and the entry is recorded as failed.
+   * disk, processed or not. Only a complete capture can remain recorded.
    */
   readonly processingFailure?: {
     readonly error: unknown
     readonly operation?: 'capture' | 'merge' | 'transcode'
     readonly warnOnly?: boolean
+    readonly incomplete?: boolean
   }
   /** Tabs of the retained segments, keyed by part number. */
   readonly tabs?: ReadonlyMap<number, SegmentTab>
@@ -478,7 +479,9 @@ export class WorkerRecordingCoordinator
       failures.processingFailure = finalized.processingFailure
       await this.manifest?.completeCurrent(
         createCompletedManifestOptions({
-          captureFailed: finalized.captureFailure !== undefined,
+          captureFailed:
+            finalized.captureFailure !== undefined ||
+            finalized.processingFailure?.incomplete === true,
           deferred: finalized.deferred,
           keepArtifacts,
           result,

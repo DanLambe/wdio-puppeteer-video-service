@@ -141,6 +141,20 @@ describe('worker runtime in WebDriver BiDi sessions', () => {
     expect(windows.after).not.toHaveBeenCalled()
   })
 
+  it('skips a rejected Classic switch but resumes capture after a rejected close', async () => {
+    const { worker, windows } = await createWorker({ isBidi: false })
+    const error = new Error('rejected')
+    for (const command of ['switchWindow', 'switchToWindow', 'newWindow']) {
+      await worker.afterCommand(command, [], undefined, error)
+    }
+    expect(windows.after).not.toHaveBeenCalled()
+    await worker.afterCommand('closeWindow', [], undefined, error)
+    expect(windows.after).toHaveBeenCalledExactlyOnceWith(
+      'closeWindow',
+      'close-failed',
+    )
+  })
+
   it('keeps Classic sessions and ignored window changes on window commands', async () => {
     const classic = await createWorker({ isBidi: false })
     await classic.worker.beforeCommand('switchToWindow', ['a'])

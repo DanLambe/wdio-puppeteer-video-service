@@ -364,7 +364,9 @@ export class ManifestWorkerRecorder {
     // segment's failure stays recorded when a later one succeeds, and a
     // success leaves the entry pending while other tasks remain.
     const outcome =
-      options.replaces && existing.processing.outcome === 'failed'
+      options.replaces &&
+      existing.processing.outcome === 'failed' &&
+      (existing.capture.decision === 'failed' || options.decision !== 'failed')
         ? {
             decision: existing.capture.decision,
             processingOutcome: existing.processing.outcome,

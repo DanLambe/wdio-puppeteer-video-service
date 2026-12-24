@@ -666,7 +666,7 @@ describe('Segment processing failure at the end of a kept recording', () => {
       await expect(ended).rejects.toBe(error)
       expect(reporting.completeCurrent).toHaveBeenCalledOnce()
       expect(reporting.completeCurrent).toHaveBeenCalledWith({
-        decision: 'failed',
+        decision: 'recorded',
         paths: files,
         processingOutcome: 'failed',
         processingOperation: 'transcode',
@@ -719,7 +719,8 @@ describe('Segment processing failure at the end of a kept recording', () => {
       await expect(reporting.endFailedTest()).rejects.toBe(failure())
 
       expect(reporting.completeCurrent.mock.calls[0]?.[0]).toMatchObject({
-        decision: 'failed',
+        decision: 'recorded',
+        processingOutcome: 'failed',
         tabs: THREE_TABS,
       })
       expect(reporting.attach).toHaveBeenCalledOnce()
@@ -742,6 +743,8 @@ describe('Segment processing failure at the end of a kept recording', () => {
 
     expect(reporting.completeCurrent).toHaveBeenCalledWith(
       expect.objectContaining({
+        decision: 'failed',
+        processingOutcome: 'failed',
         paths: files,
         tabs: new Map([
           [1, THREE_TABS.get(1)],
@@ -767,7 +770,7 @@ describe('Segment processing failure at the end of a kept recording', () => {
 
     expect(reporting.completeCurrent).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
-        decision: 'failed',
+        decision: 'recorded',
         paths: files,
         processingOutcome: 'failed',
         processingOperation: 'transcode',

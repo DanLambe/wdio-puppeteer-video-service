@@ -15,6 +15,7 @@ import {
 } from './constants.js'
 import {
   checkGlobalSlotDirectories,
+  type OutputRootKind,
   resolveGlobalSlotRunDirectories,
 } from './global-slot-directory.js'
 import { createLauncherRegistrationError } from './launcher-context.js'
@@ -35,6 +36,7 @@ export interface RecordingSlotSchedulerDependencies {
   clock?: ClockBoundary
   fileSystem?: FileSystemBoundary
   inProcessState?: InProcessRecordingSlotState
+  outputRoot?: OutputRootKind
   process?: ProcessBoundary
 }
 
@@ -79,6 +81,7 @@ export class RecordingSlotScheduler {
   private readonly inProcessState: InProcessRecordingSlotState
   private readonly log: ServiceLogger
   private readonly options: RecordingSlotSchedulerOptions
+  private readonly outputRoot: OutputRootKind
   private readonly process: ProcessBoundary
   private readonly resourceLabel: 'recording' | 'post-processing'
   private globalSlotLease: OwnedFileLease | undefined
@@ -96,6 +99,7 @@ export class RecordingSlotScheduler {
     this.inProcessState = dependencies.inProcessState ?? sharedInProcessState
     this.log = log
     this.options = options
+    this.outputRoot = dependencies.outputRoot ?? 'configured-output'
     this.process = dependencies.process ?? nodeProcess
     this.resourceLabel = options.resourceLabel ?? 'recording'
   }
@@ -250,6 +254,7 @@ export class RecordingSlotScheduler {
       this.options.outputDir,
       this.options.globalRecordingLockDir,
       lockDir,
+      this.outputRoot,
     )
     await this.fileSystem.mkdir(lockDir).catch((error: unknown) => {
       throw new OwnedFileLeaseOperationalError(

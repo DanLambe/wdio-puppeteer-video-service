@@ -6,6 +6,7 @@ import {
   arePlainDirectories,
   isDirectChildDirectory,
   isSafeGlobalSlotRunId,
+  type OutputRootKind,
 } from '../service/global-slot-directory.js'
 import { writeFileAtomically } from './atomic-write.js'
 import {
@@ -57,19 +58,27 @@ export const getReporterFragmentDirectory = (
 const checkReporterDirectory = (
   outputDir: string,
   directory: string,
+  rootKind: OutputRootKind,
 ): Promise<boolean> =>
   arePlainDirectories(
     [outputDir, directory],
     (unsafe) =>
       `[WdioPuppeteerVideoService] Refusing to access reporter fragments in ${unsafe}`,
+    rootKind,
   )
 
 export const writeReporterFragment = async (
   outputDir: string,
   fragment: ReporterFragmentV1,
+  rootKind: OutputRootKind = 'configured-output',
 ): Promise<string> => {
   const fragmentDir = getReporterFragmentDirectory(outputDir, fragment.runId)
-  await checkReporterDirectory(outputDir, fragmentDir)
+  await arePlainDirectories(
+    [outputDir, fragmentDir],
+    (unsafe) =>
+      `[WdioPuppeteerVideoService] Refusing to write reporter fragments in ${unsafe}`,
+    rootKind,
+  )
   await fs.mkdir(fragmentDir, { recursive: true })
   const fileName = `${sanitizeFileToken(fragment.cid)}-${process.pid.toString()}-${randomUUID()}.json`
   const fragmentPath = path.join(fragmentDir, fileName)
@@ -87,6 +96,7 @@ export const writeReporterFragment = async (
 export const removeReporterFragments = async (
   outputDir: string,
   runId: string,
+  rootKind: OutputRootKind = 'configured-output',
 ): Promise<void> => {
   if (!isSafeGlobalSlotRunId(runId)) {
     throw new TypeError(
@@ -102,7 +112,11 @@ export const removeReporterFragments = async (
       '[WdioPuppeteerVideoService] Refusing to remove reporter fragments outside their work directory.',
     )
   }
-  const present = await checkReporterDirectory(outputDir, runDirectory)
+  const present = await checkReporterDirectory(
+    outputDir,
+    runDirectory,
+    rootKind,
+  )
   if (!present) {
     return
   }
@@ -113,12 +127,13 @@ export const removeReporterFragments = async (
 export const readReporterFragments = async (
   outputDir: string,
   runId: string,
+  rootKind: OutputRootKind = 'configured-output',
 ): Promise<{
   fragments: ReporterFragmentV1[]
   invalidFiles: string[]
 }> => {
   const fragmentDir = getReporterFragmentDirectory(outputDir, runId)
-  if (!(await checkReporterDirectory(outputDir, fragmentDir))) {
+  if (!(await checkReporterDirectory(outputDir, fragmentDir, rootKind))) {
     return { fragments: [], invalidFiles: [] }
   }
   const files = await fs
@@ -195,6 +210,11 @@ const isReporterFragment = (
     typeof fragment.completedAt === 'string' &&
     (fragment.notRecordedReason === undefined ||
       typeof fragment.notRecordedReason === 'string') &&
+    (fragment.hookFailures === undefined ||
+      (Array.isArray(fragment.hookFailures) &&
+        fragment.hookFailures.every(
+          (failure) => typeof failure === 'string',
+        ))) &&
     Array.isArray(fragment.outcomes) &&
     fragment.outcomes.every((outcome) =>
       isReporterOutcome(outcome, expectedRunId, fragment.cid),

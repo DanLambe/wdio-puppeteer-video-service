@@ -43,6 +43,8 @@ export interface FileSystemBoundary {
 }
 
 export interface ProcessBoundary {
+  /** Enable same-PID recovery only for leases shared across launcher runs. */
+  readonly startedAt?: number
   readonly pid: number
   readonly platform: NodeJS.Platform
   environment(name: string): string | undefined

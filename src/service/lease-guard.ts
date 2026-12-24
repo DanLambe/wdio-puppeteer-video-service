@@ -91,11 +91,37 @@ const removeMarker = async (
   await removeEmptyDirectory(dir, env)
 }
 
-const markerPid = (contents: string, token: string): number | undefined => {
+// A PID can be reused between launches. Never age out another live PID or
+// infer death from incomplete metadata. Allow for clock precision at startup.
+export const leaseOwnerAlive = (
+  env: LeaseEnvironment,
+  pid: number,
+  createdAt?: number,
+): boolean => {
+  const { startedAt } = env.process
+  if (
+    pid === env.process.pid &&
+    startedAt !== undefined &&
+    createdAt !== undefined &&
+    createdAt > 0 &&
+    createdAt < startedAt - 1000 &&
+    env.clock.now() >= startedAt
+  ) {
+    return false
+  }
+  return env.process.isAlive(pid)
+}
+
+const markerOwner = (
+  contents: string,
+  token: string,
+): { pid: number; createdAt?: number } | undefined => {
   try {
     const record = JSON.parse(contents) as {
       ownerToken?: unknown
       pid?: unknown
+      schemaVersion?: unknown
+      createdAt?: unknown
     } | null
     if (
       record?.ownerToken === token &&
@@ -103,7 +129,12 @@ const markerPid = (contents: string, token: string): number | undefined => {
       Number.isInteger(record.pid) &&
       record.pid > 0
     ) {
-      return record.pid
+      return {
+        pid: record.pid,
+        ...(record.schemaVersion === 1 && typeof record.createdAt === 'number'
+          ? { createdAt: record.createdAt }
+          : {}),
+      }
     }
   } catch {
     // Give torn or foreign metadata the same grace period as a partial lease.
@@ -163,11 +194,10 @@ const recoverGuard = async (
 
   const marker = await readLeaseSnapshot(path.join(dir, token), fileSystem)
   if (marker) {
-    const pid = markerPid(marker.contents, token)
-    const protectedMarker =
-      pid === undefined
-        ? !hasReachedLeaseAge(marker.stats, clock.now(), invalidStaleMs)
-        : env.process.isAlive(pid)
+    const owner = markerOwner(marker.contents, token)
+    const protectedMarker = owner
+      ? leaseOwnerAlive(env, owner.pid, owner.createdAt)
+      : !hasReachedLeaseAge(marker.stats, clock.now(), invalidStaleMs)
     if (protectedMarker) {
       return false
     }

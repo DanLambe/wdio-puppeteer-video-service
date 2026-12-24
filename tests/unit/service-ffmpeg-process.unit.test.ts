@@ -168,6 +168,79 @@ describe('ffmpeg runner process handling', () => {
     })
   })
 
+  it('summarizes ignored loader warnings once without logging their paths', async () => {
+    const process = new FakeFfmpegProcess()
+    const log = vi.fn()
+    const harness = createRunnerHarness(0, { errorOnly: true, log })
+    const result = harness.run(process)
+    process.stderr?.write(
+      "ERROR: ld.so: object '/private/agent.so' from --preload cannot be preloaded (missing): ignored.\n".repeat(
+        3,
+      ),
+    )
+    process.emit('close', 0)
+    await expect(result).resolves.toBe(true)
+    expect(log).toHaveBeenCalledExactlyOnceWith(
+      'debug',
+      expect.stringContaining('loader warnings during ffmpeg merge (3)'),
+    )
+    expect(JSON.stringify(log.mock.calls)).not.toContain('/private/')
+  })
+
+  it.each(['LD_PRELOAD', '/etc/ld.so.preload', '--preload', 'unknown'])(
+    'ignores only known loader sources across chunks (%s)',
+    async (source) => {
+      const process = new FakeFfmpegProcess()
+      const onResult = vi.fn()
+      const harness = createRunnerHarness(0, { errorOnly: true, onResult })
+      const result = harness.run(process)
+      const warning = `ERROR: ld.so: object '/x' from ${source} cannot be preloaded (missing): ignored.`
+      for (const byte of Buffer.from(`${warning}\n`)) {
+        process.stderr?.write(Buffer.from([byte]))
+      }
+      process.emit('close', 0)
+      await expect(result).resolves.toBe(source !== 'unknown')
+      expect(onResult.mock.calls[0]?.[0].diagnostic).toBe(
+        source === 'unknown' ? warning : '',
+      )
+    },
+  )
+
+  it.each(['', 'decode error', 'unrecognized diagnostic\n'])(
+    'recognizes split loader warnings while retaining other stderr (%s)',
+    async (other) => {
+      const process = new FakeFfmpegProcess()
+      const onResult = vi.fn()
+      const harness = createRunnerHarness(0, { errorOnly: true, onResult })
+      const result = harness.run(process)
+      process.stderr?.write("ERROR: ld.so: object '/x' from LD_PRE")
+      process.stderr?.write('LOAD cannot be preloaded (missing): ignored.\r\n')
+      process.stderr?.write(
+        'ffmpeg: /lib/x.so: no version information available (required by ffmpeg)\n',
+      )
+      process.stderr?.write(other)
+      process.emit('close', 0)
+      await expect(result).resolves.toBe(!other)
+      expect(onResult.mock.calls[0]?.[0].diagnostic).toBe(other.trim())
+    },
+  )
+
+  it.each([
+    "ERROR: ld.so: object '/x' from LD_PRELOAD cannot be preloaded (missing): ignored.",
+    `ERROR: ld.so: object '/${'x'.repeat(5000)}' from LD_PRELOAD cannot be preloaded (missing): ignored.\n`,
+    'decode error: no version information available (required by ffmpeg)\n',
+  ])(
+    'fails closed on a partial, oversized or unknown loader message %#',
+    async (line) => {
+      const process = new FakeFfmpegProcess()
+      const harness = createRunnerHarness(0, { errorOnly: true })
+      const result = harness.run(process)
+      process.stderr?.write(line)
+      process.emit('close', 0)
+      await expect(result).resolves.toBe(false)
+    },
+  )
+
   it('includes captured stderr when ffmpeg exits nonzero', async () => {
     const process = new FakeFfmpegProcess()
     const harness = createRunnerHarness()

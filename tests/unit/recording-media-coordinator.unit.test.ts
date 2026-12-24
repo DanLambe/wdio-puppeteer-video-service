@@ -445,6 +445,35 @@ describe('RecordingMediaCoordinator', () => {
     },
   )
 
+  it.each(['throw', 'return'] as const)(
+    'fails a merge when a part disappears before %s',
+    async (mode) => {
+      const { context, coordinator, harness, inputs, recorder } =
+        await createMergeScenario(true)
+      harness.merge.mockImplementation(async () => {
+        await fs.unlink(inputs[0] as string)
+        if (mode === 'throw') {
+          throw new Error('interrupted')
+        }
+        return undefined
+      })
+      const flush = coordinator.flush()
+      if (mode === 'throw') {
+        await expect(flush).rejects.toThrow('interrupted')
+      } else {
+        await flush
+      }
+      await recorder.flush()
+      const entry = (await aggregateManifestRun(context, 0)).runs[0]?.entries[0]
+      expect(entry?.capture.decision).toBe('failed')
+      expect(entry?.capture.reason).toBe('deferred-merge-input-missing')
+      expect(entry?.capture.segments.map(({ path }) => path)).toEqual([
+        'tabs_part2.webm',
+      ])
+      expect(entry?.processing.outcome).toBe('failed')
+    },
+  )
+
   it('fails an entry whose task threw and left no media', async () => {
     const { context, coordinator, harness, inputs, recorder } =
       await createMergeScenario(true)

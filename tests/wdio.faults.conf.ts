@@ -17,6 +17,9 @@ export const config: WebdriverIO.Config = {
   capabilities: [
     {
       browserName: 'chrome',
+      ...(process.env.WDIO_PROTOCOL === 'classic'
+        ? { 'wdio:enforceWebDriverClassic': true }
+        : {}),
       'goog:chromeOptions': {
         args: [
           '--headless=new',

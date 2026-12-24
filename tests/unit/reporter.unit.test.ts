@@ -281,6 +281,56 @@ describe('WdioPuppeteerVideoReporter', () => {
     )
   })
 
+  it('shows teardown failures once without changing tests and strips terminal formatting', async () => {
+    const outputDir = await createTempDir()
+    const context = await createManifestRunContext(outputDir)
+    const config = {}
+    assignManifestRunContext(config, context)
+    const reporter = new WdioPuppeteerVideoReporter({ outputDir })
+    const runner = {
+      cid: '0-0',
+      config,
+      specs: ['spec.ts'],
+      capabilities: { browserName: 'chrome' },
+      start: new Date(),
+    } as unknown as RunnerStats
+    reporter.onRunnerStart(runner)
+    reporter.onTestFail({
+      uid: 'a',
+      title: 'assertion',
+      state: 'failed',
+      duration: 1,
+      error: new Error('Expected: \x1b[32m"nope"\x1b[39m'),
+    } as TestStats)
+    for (const title of ['after each', 'after all']) {
+      const hook = {
+        uid: title,
+        title,
+        parent: 'checkout',
+        state: 'failed',
+        error: new Error(`\x1b[31m${title} <failure>\x1b[0m`),
+      } as Parameters<typeof reporter.onHookEnd>[0]
+      reporter.onHookEnd(Object.assign({}, hook, { retried: true }))
+      reporter.onHookEnd(hook)
+    }
+    reporter.onRunnerEnd(runner)
+    await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
+    const { fragments } = await readReporterFragments(outputDir, context.runId)
+    expect(fragments[0]?.outcomes).toHaveLength(1)
+    expect(fragments[0]?.hookFailures).toHaveLength(2)
+    expect(JSON.stringify(fragments)).not.toContain('\\u001b')
+    await generateVideoReportForRun({ outputDir, runId: context.runId })
+    const html = await fs.readFile(
+      path.join(outputDir, 'video-report.html'),
+      'utf8',
+    )
+    expect(html).toContain('expected: &quot;nope&quot;')
+    expect(html).toContain('checkout')
+    for (const title of ['after each', 'after all']) {
+      expect(html.split(`${title} &lt;failure&gt;`)).toHaveLength(2)
+    }
+  })
+
   it('captures retries, final outcomes, and skipped tests before one final flush', async () => {
     const outputDir = await createTempDir()
     const context = await createManifestRunContext(outputDir)
@@ -1583,6 +1633,30 @@ describe("removing a run's reporter fragments", () => {
         ),
       ).toBe(workDirectory)
     }
+  })
+
+  it('reads, publishes and removes through a configured link but refuses a replaced pinned root', async () => {
+    const target = await createTempDir()
+    const outputDir = path.join(await createTempDir(), 'videos')
+    await fs.symlink(target, outputDir, linkType)
+    const runId = 'linked-run'
+    const fragment = createFragment(runId, '0-0', [], [])
+    await writeReporterFragment(outputDir, fragment)
+    await expect(
+      readReporterFragments(outputDir, runId),
+    ).resolves.toMatchObject({ fragments: [fragment] })
+    await expect(
+      generateVideoReportForRun({ outputDir, runId, rootKind: 'plain' }),
+    ).rejects.toThrow('not a plain directory')
+    await expect(
+      removeReporterFragments(outputDir, runId, 'plain'),
+    ).rejects.toThrow('not a plain directory')
+    expect(await fs.readdir(target)).toEqual(['.wdio-video-report'])
+    await expect(
+      generateVideoReportForRun({ outputDir, runId }),
+    ).resolves.toBeDefined()
+    await removeReporterFragments(outputDir, runId)
+    expect(await fs.readdir(target)).toEqual(['video-report.html'])
   })
 
   it('refuses a linked work directory and leaves its target alone', async () => {

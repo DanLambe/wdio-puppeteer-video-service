@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 import type { Frameworks } from '@wdio/types'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import {
   nodeFileSystem,
   nodeProcess,
@@ -13,6 +14,7 @@ import { DeferredEncoder } from '../../src/service/deferred-encode.js'
 import {
   FfmpegProcessRegistry,
   runFfmpeg,
+  spawnFfmpegProcess,
 } from '../../src/service/ffmpeg-runner.js'
 import { FfmpegRuntime } from '../../src/service/ffmpeg-runtime.js'
 import {
@@ -40,7 +42,13 @@ import { decodeColorTimeline, solidPng } from '../utils/media-timeline.js'
 
 // FFmpeg 6.1.1 reports decode errors but exits zero for both fixtures, even
 // with -xerror during validation. Other versions may instead exit nonzero.
-it('keeps the original frames and segments when FFmpeg reports decode errors', async () => {
+it.each([false, true])(
+  'keeps the original frames and segments on decode errors (loader warning %s)',
+  checkDecodeErrors,
+  30_000,
+)
+
+async function checkDecodeErrors(noisy: boolean): Promise<void> {
   const { options } = resolveServiceConfiguration({
     processing: { ffmpeg: { timeoutMs: 10_000 } },
   })
@@ -52,7 +60,21 @@ it('keeps the original frames and segments when FFmpeg reports decode errors', a
     process: nodeProcess,
     processRegistry: new FfmpegProcessRegistry(),
     runFfmpeg: (input, processRegistry) =>
-      runFfmpeg(input, { processRegistry }),
+      runFfmpeg(input, {
+        processRegistry,
+        spawnProcess(command, args) {
+          const child = spawnFfmpegProcess(command, args)
+          // Exercise the real stderr classifier, including the spool encoder.
+          if (noisy && child.stderr instanceof Readable) {
+            child.stderr.unshift(
+              Buffer.from(
+                "ERROR: ld.so: object '/opt/agent.so' from LD_PRELOAD cannot be preloaded (cannot open shared object file): ignored.\n",
+              ),
+            )
+          }
+          return child
+        },
+      }),
   })
   expect(await runtime.ensureReady()).toBe(true)
   const encoder = new DeferredEncoder({
@@ -156,9 +178,9 @@ it('keeps the original frames and segments when FFmpeg reports decode errors', a
   } finally {
     await fs.rm(outputDir, { recursive: true, force: true })
   }
-}, 30_000)
+}
 
-it('preserves healthy parts and fails merge when the middle input is empty, corrupt, or missing across timings and failure policies', async () => {
+it('distinguishes failed processing from lost merge inputs across timings and failure policies', async () => {
   const { options: baseOptions } = resolveServiceConfiguration({
     processing: { ffmpeg: { timeoutMs: 10_000 } },
   })
@@ -292,10 +314,15 @@ it('preserves healthy parts and fails merge when the middle input is empty, corr
       ]).spans.map((span) => span.color),
     ).toEqual(['red', 'blue', 'green'])
 
-    // Damaged middle input across both timings, both failure policies, and all 3 fault modes.
+    // Compare a processing-only failure to damage to the middle input.
     for (const timing of ['after-test', 'after-worker'] as const) {
       for (const failurePolicy of ['warn', 'error'] as const) {
-        for (const mode of ['empty', 'corrupt', 'missing'] as const) {
+        for (const mode of [
+          'empty',
+          'corrupt',
+          'missing',
+          'processing',
+        ] as const) {
           const caseDir = await fs.mkdtemp(
             path.join(
               os.tmpdir(),
@@ -316,7 +343,7 @@ it('preserves healthy parts and fails merge when the middle input is empty, corr
               await fs.writeFile(part2, '')
             } else if (mode === 'corrupt') {
               await fs.writeFile(part2, 'broken header')
-            } else {
+            } else if (mode === 'missing') {
               await fs.rm(part2, { force: true })
             }
           }
@@ -349,6 +376,7 @@ it('preserves healthy parts and fails merge when the middle input is empty, corr
             cid: '0-0',
             context,
             framework: 'mocha',
+            processingTiming: timing,
           })
           const captureSession = new CaptureSession()
           const mediaPipeline = new MediaPipeline({
@@ -359,6 +387,9 @@ it('preserves healthy parts and fails merge when the middle input is empty, corr
             process: nodeProcess,
             runtime,
           })
+          if (mode === 'processing') {
+            vi.spyOn(mediaPipeline, 'merge').mockResolvedValue(undefined)
+          }
           const media = new RecordingMediaCoordinator({
             captureSession,
             ffmpegRuntime: runtime,
@@ -474,7 +505,14 @@ it('preserves healthy parts and fails merge when the middle input is empty, corr
           const entry = aggregated.runs[0]?.entries.at(-1)
           expect(entry?.processing.outcome).toBe('failed')
           expect(entry?.processing.operation).toBe('merge')
+          expect(entry?.processing.timing).toBe(timing)
+          if (mode === 'processing') {
+            expect(entry?.capture.decision).toBe('recorded')
+            expect(entry?.capture.segments).toHaveLength(3)
+            await expect(fs.readFile(part2)).resolves.toEqual(part2Bytes)
+          }
           if (mode === 'empty' || mode === 'missing') {
+            expect(entry?.capture.decision).toBe('failed')
             expect(
               entry?.capture.segments.map((segment) => segment.path),
             ).not.toContain('case_part2.webm')

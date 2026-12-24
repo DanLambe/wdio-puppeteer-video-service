@@ -3,7 +3,7 @@ import { type ClockBoundary, systemClock } from './boundaries.js'
 import {
   FFMPEG_CLOSE_TIMEOUT_MS,
   FfmpegCloseUnconfirmedError,
-  hasFfmpegError,
+  FfmpegDiagnostics,
 } from './ffmpeg-outcome.js'
 import {
   guardLateErrors,
@@ -12,7 +12,6 @@ import {
   terminateFfmpegProcessTree,
   waitForTaskOrTimeout,
 } from './process-supervisor.js'
-import { Utf8TailBuffer } from './utf8-tail-buffer.js'
 
 export interface FfmpegResult {
   readonly code: number | null
@@ -51,9 +50,8 @@ export class ScreencastEncoder {
   private readonly closedState = Promise.withResolvers<void>()
   private readonly completedState = Promise.withResolvers<void>()
   private readonly failedState = Promise.withResolvers<Error>()
-  private readonly stderr = new Utf8TailBuffer(4_000)
+  private readonly stderr = new FfmpegDiagnostics(4_000)
   private finishedDiagnostic: string | undefined
-  private stderrError = false
   private closeUnconfirmed: FfmpegCloseUnconfirmedError | undefined
   private exitFailure: Error | undefined
   private failure: Error | undefined
@@ -91,7 +89,7 @@ export class ScreencastEncoder {
       code: this.child.exitCode,
       diagnostic: (this.finishedDiagnostic ?? this.stderr.peek()).trim(),
       signal: this.child.signalCode,
-      ...(this.stderrError ? { stderrError: true } : {}),
+      ...(this.stderr.hasError ? { stderrError: true } : {}),
       ...(this.closeUnconfirmed
         ? { closeUnconfirmed: this.closeUnconfirmed }
         : {}),
@@ -119,7 +117,6 @@ export class ScreencastEncoder {
   }
 
   private readonly onDiagnostic = (chunk: Buffer): void => {
-    this.stderrError ||= hasFfmpegError(chunk)
     this.stderr.append(chunk)
   }
 

@@ -3,7 +3,11 @@ import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { ManifestToolVersions } from '../manifest.js'
-import { isSafeGlobalSlotRunId } from './global-slot-directory.js'
+import {
+  isSafeGlobalSlotRunId,
+  type OutputRootKind,
+  resolveConfiguredDirectory,
+} from './global-slot-directory.js'
 import {
   checkManifestDirectories,
   getManifestJournalDirectory,
@@ -35,6 +39,7 @@ interface ManifestWorkerContextEnvelope {
 export const createManifestRunContext = async (
   outputDir: string,
   runId: string = randomUUID(),
+  rootKind: OutputRootKind = 'configured-output',
 ): Promise<ManifestRunContext> => {
   if (!isSafeGlobalSlotRunId(runId)) {
     throw new TypeError(
@@ -43,7 +48,10 @@ export const createManifestRunContext = async (
   }
   const context: ManifestRunContext = {
     runId,
-    outputDir: path.resolve(outputDir),
+    outputDir:
+      rootKind === 'plain'
+        ? path.resolve(outputDir)
+        : await resolveConfiguredDirectory(outputDir),
     startedAt: new Date().toISOString(),
     tools: {
       service: readPackageVersion('wdio-puppeteer-video-service'),

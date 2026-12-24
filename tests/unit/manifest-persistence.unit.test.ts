@@ -81,6 +81,24 @@ describe('manifest publication', () => {
     },
   )
 
+  it('publishes past a previous launcher that used this PID', async () => {
+    const context = await createManifestRunContext(outputDir)
+    const createdAt = Date.now() - 86_400_000
+    await fs.writeFile(
+      path.join(outputDir, '.wdio-video-manifest.lock'),
+      JSON.stringify({
+        schemaVersion: 1,
+        ownerToken: 'prior-launcher',
+        pid: process.pid,
+        createdAt,
+        updatedAt: createdAt,
+        payload: { resource: 'manifest-aggregation' },
+      }),
+    )
+    await save(context)
+    expect(await fs.readdir(outputDir)).toEqual(['manifest.json'])
+  })
+
   it('serializes simultaneous writers without losing a completed run', async () => {
     const contexts = await Promise.all(
       ['a', 'b', 'c', 'd'].map((id) => createManifestRunContext(outputDir, id)),

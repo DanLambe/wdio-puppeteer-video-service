@@ -20,6 +20,7 @@ import {
 } from './lease-files.js'
 import {
   type LeaseEnvironment,
+  leaseOwnerAlive,
   removeLeaseFile,
   retryLeaseIO,
   withLeaseGuard,
@@ -348,7 +349,11 @@ const reclaimable = (
 ): boolean => {
   const metadata = parseOwnedFileLeaseMetadata(snapshot.contents)
   if (metadata) {
-    return !env.process.isAlive(metadata.pid)
+    const createdAt =
+      metadata.format === 'v1' && metadata.updatedAt === metadata.createdAt
+        ? metadata.createdAt
+        : undefined
+    return !leaseOwnerAlive(env, metadata.pid, createdAt)
   }
   return hasReachedLeaseAge(snapshot.stats, env.clock.now(), invalidStaleMs)
 }

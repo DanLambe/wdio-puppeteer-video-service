@@ -373,6 +373,29 @@ describe('recording policy', () => {
     },
   )
 
+  it.each(['transcode', 'merge'] as const)(
+    'separates %s failure from healthy capture',
+    (operation) => {
+      const options = {
+        deferred: false,
+        keepArtifacts: true,
+        result: 'passed' as const,
+        processingFailure: 'failed processing',
+        processingOperation: operation,
+      }
+      expect(
+        createCompletedManifestOptions({ ...options, paths: ['part1.webm'] }),
+      ).toMatchObject({
+        decision: 'recorded',
+        processingOutcome: 'failed',
+        processingOperation: operation,
+      })
+      expect(
+        createCompletedManifestOptions({ ...options, paths: [] }).decision,
+      ).toBe('failed')
+    },
+  )
+
   it('records failed processing as failed with its files and tabs, before a capture failure', () => {
     const tabs = new Map([
       [1, { contextId: 'tab-a', ordinal: 1, reason: 'start' as const }],

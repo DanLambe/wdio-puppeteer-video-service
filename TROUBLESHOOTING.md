@@ -193,9 +193,12 @@ the same way, such as "Tab 2 · test command" or "Tabs 1 → 2 → 1" for a merg
   service's `logLevel: 'trace'` it logs each of these decisions as
   "Tab decision #n".
 - **The entry is `failed` with `capture-incomplete`.** The test drove a tab
-  whose recording could not start. Each tab gets two consecutive attempts; the
-  service warns with the tab's id. Segments recorded before and after the gap
-  are kept.
+  whose recording could not start. Classic and BiDi sessions both report
+  these gaps. BiDi allows two consecutive start attempts per tab. The service
+  warns with the tab's id and retains segments according to the retention policy.
+  In a Classic session the tab may be one that `switchWindow` only passed
+  through while matching a URL, title or window name. Pass a window handle to
+  `switchWindow` or `switchToWindow` to go directly to the tab you want.
 - **A segment starts on the wrong tab just after `switchToWindow`.** A switch
   the browser rejects returns recording to WebdriverIO's current window, with
   reason `switch-failed` if the service had already moved away. When Puppeteer
@@ -470,7 +473,9 @@ During recovery, `.wl-<hash>` is a guard directory containing one owner's
 randomly named marker. A private `.ws-<token>` directory can remain after a
 crash before publication. It does not block the next attempt. Leave both
 directories alone during a run. Use plain directories for service-owned
-paths. The service refuses symlinks and Windows junctions during cleanup.
+paths. The launcher resolves an existing linked `outputDir` or external
+`concurrency.lockDir` at startup. Links and Windows junctions below those
+roots are refused during cleanup.
 
 Permission, read/write, and directory failures are operational errors, not busy
 slots. A faulty candidate does not abandon the wait for other healthy-but-busy
@@ -549,8 +554,12 @@ removed explicitly.
 If the launcher loses ownership of the manifest lock before publication, it
 keeps the last published manifest and the pending journals. Inspect the lock
 owner and check for other processes replacing files under `outputDir`.
-Use a plain directory and plain files for the manifest, journals and reporter
-fragments. The reporter's file name must be a single component without `/`
+Keep the service's work directories and files beneath `outputDir` free of
+links. If a previous launcher died while holding the manifest lock, a new
+launcher with the same PID can reclaim an older lock and recovery guard
+when their timestamps clearly predate this process. Use local storage within
+one host and PID namespace for concurrent runs.
+The reporter's file name must be a single component without `/`
 or `\`.
 
 ## Windows path or filename errors

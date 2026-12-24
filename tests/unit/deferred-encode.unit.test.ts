@@ -152,6 +152,18 @@ const createFfmpeg = (
   return { admissions, port, runs, state }
 }
 
+const onRetryAdmission = (
+  port: DeferredEncoderOptions['ffmpeg'],
+  beforeRetry: () => void | Promise<void>,
+) => {
+  vi.mocked(port.withPostProcessSlot)
+    .mockImplementationOnce(async (_, task) => task())
+    .mockImplementationOnce(async (_, task) => {
+      await beforeRetry()
+      return task()
+    })
+}
+
 const createEncoder = (
   ffmpeg: DeferredEncoderOptions['ffmpeg'],
   overrides: Partial<DeferredEncoderOptions> = {},
@@ -379,6 +391,153 @@ describe('deferred encoder', () => {
     expect(await exists(held.spool.path)).toBe(false)
   })
 
+  it('keeps the first FFmpeg error and cleans the reserved name after a transient retry check failure', async () => {
+    const held = await spooled(1)
+    // Exercise the actual reservation when the originally planned name is taken.
+    await fs.writeFile(held.segment.recordingPath, 'other recording')
+    const ffmpeg = createFfmpeg([
+      async () => exited(1, 'share went away'),
+      encodes,
+    ])
+    onRetryAdmission(ffmpeg.port, () => {
+      vi.spyOn(fs, 'lstat').mockRejectedValueOnce(
+        Object.assign(new Error('transient lstat failure'), { code: 'EIO' }),
+      )
+    })
+
+    const [result] = await createEncoder(ffmpeg.port).encoder.encodeAll(
+      [held],
+      2,
+    )
+
+    expect(ffmpeg.runs).toHaveLength(1)
+    expect(result?.outcome).toMatchObject({
+      kind: 'kept',
+      failure: expect.stringMatching(
+        /share went away.*transient lstat failure/u,
+      ),
+    })
+    expect(await fs.readFile(held.segment.recordingPath, 'utf8')).toBe(
+      'other recording',
+    )
+    expect(
+      await fs.readFile(
+        path.join(outputDir, 'checkout_part1.frames.mkv'),
+        'utf8',
+      ),
+    ).toBe('frames of part 1')
+    expect(
+      (await fs.readdir(outputDir)).filter((name) => name.endsWith('.webm')),
+    ).toEqual(['checkout_part1.webm'])
+  })
+
+  it('never retries or removes a nonempty output when its size check fails', async () => {
+    const held = await spooled(1)
+    const ffmpeg = createFfmpeg()
+    const { encoder, logs } = createEncoder(ffmpeg.port, {
+      fileSystem: {
+        stat: vi.fn().mockRejectedValue(new Error('stat failed')),
+        unlink: nodeFileSystem.unlink,
+      },
+    })
+
+    const [result] = await encoder.encodeAll([held], 2)
+
+    expect(ffmpeg.runs).toHaveLength(1)
+    expect(result?.outcome).toMatchObject({
+      kind: 'kept',
+      failure: expect.stringContaining('stat failed'),
+    })
+    expect(await fs.readFile(held.segment.recordingPath, 'utf8')).toBe('vp9')
+    expect(logs).toContainEqual({
+      level: 'warn',
+      message: expect.stringContaining('no longer an empty file'),
+    })
+  })
+
+  it('stops when the reserved directory disappears before the retry', async () => {
+    const held = await spooled(1)
+    const root = path.join(outputDir, 'reserved')
+    const recordingPath = path.join(root, 'checkout.webm')
+    const ffmpeg = createFfmpeg([async () => exited(1, 'encode failed')])
+    onRetryAdmission(ffmpeg.port, () =>
+      fs.rename(root, path.join(outputDir, 'moved')),
+    )
+
+    const [result] = await createEncoder(ffmpeg.port).encoder.encodeAll(
+      [{ ...held, segment: { ...held.segment, recordingPath } }],
+      2,
+    )
+
+    expect(ffmpeg.runs).toHaveLength(1)
+    expect(result?.outcome).toMatchObject({
+      kind: 'kept',
+      failure: expect.stringMatching(/encode failed.*directory is missing/u),
+    })
+    expect(await exists(root)).toBe(false)
+    expect(await fs.readFile(held.spool.path, 'utf8')).toBe('frames of part 1')
+  })
+
+  it.each(['retry', 'encode', 'unlink retry'] as const)(
+    'never touches a same-named file through a root replaced during %s',
+    async (phase) => {
+      const held = await spooled(1)
+      const root = path.join(outputDir, 'pinned')
+      const peer = path.join(outputDir, 'peer')
+      const recordingPath = path.join(root, 'checkout.webm')
+      const other = path.join(peer, 'checkout.webm')
+      await fs.mkdir(root)
+      await fs.mkdir(peer)
+      await fs.writeFile(other, '')
+      const replaceRoot = async () => {
+        await fs.rename(root, path.join(outputDir, 'original'))
+        await fs.symlink(peer, root, 'junction')
+      }
+      const ffmpeg = createFfmpeg([
+        async () => {
+          if (phase === 'encode') {
+            await replaceRoot()
+          }
+          if (phase === 'unlink retry') {
+            return { kind: 'stopped', reason: 'timeout' }
+          }
+          return exited(1, 'failed to encode')
+        },
+        encodes,
+      ])
+      if (phase === 'retry') {
+        onRetryAdmission(ffmpeg.port, replaceRoot)
+      }
+      const unlink = vi.fn(nodeFileSystem.unlink)
+      if (phase === 'unlink retry') {
+        unlink.mockImplementationOnce(async () => {
+          await replaceRoot()
+          throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+        })
+      }
+      const stat = vi.fn(nodeFileSystem.stat)
+      const { encoder } = createEncoder(ffmpeg.port, {
+        fileSystem: { stat, unlink },
+      })
+      const [result] = await encoder.encodeAll(
+        [{ ...held, segment: { ...held.segment, recordingPath } }],
+        2,
+      )
+
+      expect(result?.outcome.kind).toBe('kept')
+      expect(ffmpeg.port.run).toHaveBeenCalledOnce()
+      expect(unlink).toHaveBeenCalledTimes(phase === 'unlink retry' ? 1 : 0)
+      if (phase === 'encode') {
+        expect(stat).not.toHaveBeenCalled()
+      }
+      expect(await fs.readFile(other, 'utf8')).toBe('')
+      expect(await fs.readdir(peer)).toEqual(['checkout.webm'])
+      expect(await fs.readFile(held.spool.path, 'utf8')).toBe(
+        'frames of part 1',
+      )
+    },
+  )
+
   it('retries an exit 0 that wrote nothing', async () => {
     const ffmpeg = createFfmpeg([async () => exited(0)])
     const { encoder } = createEncoder(ffmpeg.port)
@@ -487,6 +646,35 @@ describe('deferred encoder', () => {
     expect(
       await exists(path.join(outputDir, 'checkout_part1.frames.mkv')),
     ).toBe(true)
+  })
+
+  it('leaves the spool and replacement target untouched after a root swap', async () => {
+    const ffmpeg = createFfmpeg()
+    const { encoder } = createEncoder(ffmpeg.port)
+    const held = await spooled(1)
+    const root = path.join(outputDir, 'pinned')
+    const peer = path.join(outputDir, 'peer')
+    await fs.mkdir(root)
+    await fs.mkdir(peer)
+    await fs.rmdir(root)
+    await fs.symlink(peer, root, 'junction')
+    const [result] = await encoder.encodeAll(
+      [
+        {
+          ...held,
+          segment: {
+            ...held.segment,
+            recordingPath: path.join(root, 'part1.webm'),
+          },
+        },
+      ],
+      2,
+    )
+    expect(result?.outcome.kind).toBe('kept')
+    expect(ffmpeg.runs).toHaveLength(0)
+    expect(ffmpeg.port.withPostProcessSlot).toHaveBeenCalledOnce()
+    expect(await fs.readdir(peer)).toEqual([])
+    expect(await fs.readFile(held.spool.path, 'utf8')).toBe('frames of part 1')
   })
 
   it('retries an output that could not be reserved', async () => {

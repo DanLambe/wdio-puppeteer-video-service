@@ -20,6 +20,7 @@ import type { OutputFormat } from './constants.js'
 import type { ContextFollowerTarget, FollowReason } from './context-follower.js'
 import type { DeferredEncoder, UnencodedSpool } from './deferred-encode.js'
 import type { FfmpegRuntime } from './ffmpeg-runtime.js'
+import { checkRecordingDirectory } from './global-slot-directory.js'
 import { runInternal } from './internal-operation.js'
 import type { ServiceLogger } from './logging.js'
 import type { ManifestWorkerRecorder } from './manifest-runtime.js'
@@ -30,6 +31,7 @@ import type {
   CaptureStopResult,
   CaptureTarget,
   CaptureWindowOperations,
+  ClassicCloseReason,
   PuppeteerCaptureEngine,
 } from './puppeteer-capture-engine.js'
 import { RecordingLifecycle } from './recording-lifecycle.js'
@@ -197,7 +199,10 @@ export class RecordingController implements ContextFollowerTarget {
     )
   }
 
-  async afterWindowCommand(commandName: string): Promise<void> {
+  async afterWindowCommand(
+    commandName: string,
+    closeReason?: ClassicCloseReason,
+  ): Promise<void> {
     if (!this.shouldSegmentWindowChanges() || this.captureDisconnected) {
       return
     }
@@ -205,6 +210,7 @@ export class RecordingController implements ContextFollowerTarget {
     await this.captureEngine.afterWindowCommand(
       commandName,
       this.captureWindowOperations(generation),
+      closeReason,
     )
   }
 
@@ -806,8 +812,7 @@ export class RecordingController implements ContextFollowerTarget {
         if (!keepArtifacts) {
           await this.discardHeldSpools()
           await this.media.deleteRecordedSegments()
-        }
-        if (keepArtifacts) {
+        } else {
           this.checkMissingFinalizedParts()
         }
         if (this.captureFailure) {
@@ -847,12 +852,10 @@ export class RecordingController implements ContextFollowerTarget {
 
     let paths = this.captureSession.recordedPaths
     if (processingFailure) {
-      if (processingFailure.operation === 'merge') {
-        paths = this.captureSession.recordedPaths
-      } else {
-        // Finalized parts and the held parts after the failure, while their tab
-        // history is still known.
-        paths = await this.media.findExisting(this.captureSession.filePaths)
+      const evidence = await this.inspectFailedProcessing(kept)
+      paths = evidence.paths
+      if (evidence.incomplete) {
+        processingFailure = { ...processingFailure, incomplete: true }
       }
       tabs = this.readRetainedSegmentTabs(paths)
     }
@@ -929,9 +932,10 @@ export class RecordingController implements ContextFollowerTarget {
     const kept = this.captureSession.heldSegments
     const { processingFailure, processingOperation } =
       await this.finalizeHeldSegments()
-    const paths = processingFailure
-      ? await this.media.findExisting(this.captureSession.filePaths)
-      : this.captureSession.recordedPaths
+    const evidence = processingFailure
+      ? await this.inspectFailedProcessing(kept)
+      : undefined
+    const paths = evidence?.paths ?? this.captureSession.recordedPaths
     if (processingFailure) {
       // As in `finalizeMedia`: the files kept so far are never processed again.
       this.media.dropTasksForPaths(this.captureSession.filePaths)
@@ -944,9 +948,28 @@ export class RecordingController implements ContextFollowerTarget {
       ...(this.captureFailure ? { captureFailure: this.captureFailure } : {}),
       ...this.processingStatus(deferredTaskCount, processingOperation),
       paths,
-      ...(processingFailure ? { processingFailure } : {}),
+      ...(processingFailure
+        ? {
+            processingFailure: evidence?.incomplete
+              ? { ...processingFailure, incomplete: true }
+              : processingFailure,
+          }
+        : {}),
       ...(tabs.size ? { tabs } : {}),
     }
+  }
+
+  private async inspectFailedProcessing(kept: readonly HeldSegment[]) {
+    // Include held originals after a throw and check for a part lost during
+    // processing, even if the merge has already pruned its missing path.
+    const evidence = await this.media.inspectMedia(
+      this.captureSession.filePaths,
+    )
+    const incomplete =
+      !evidence.ok ||
+      evidence.valid.length < kept.length ||
+      this.captureSession.missingSegmentParts.length > 0
+    return { incomplete, paths: evidence.surviving }
   }
 
   private checkMissingFinalizedParts(): void {
@@ -1239,8 +1262,32 @@ export class RecordingController implements ContextFollowerTarget {
           }
           await task()
         }),
-      startRecording: (reason?: SegmentTabReason) =>
-        this.startRecording(reason ? { reason } : undefined),
+      startRecording: async (reason, handle) => {
+        if (
+          !this.isSegmentingGeneration(generation) ||
+          this.isSessionShuttingDown?.() ||
+          this.captureSession.hasCapture
+        ) {
+          return
+        }
+        if (this.captureSession.currentSegmentStarted) {
+          this.captureSession.advanceSegment()
+        }
+        let started = false
+        try {
+          started = await this.startRecording({ reason })
+        } finally {
+          // Classic runs after the command, when the selected window is known.
+          if (
+            !started &&
+            !this.captureSession.hasCapture &&
+            this.isSegmentingGeneration(generation) &&
+            !this.isSessionShuttingDown?.()
+          ) {
+            this.reportTabGap(handle)
+          }
+        }
+      },
       stopRecording: () => this.stopRecording(),
     }
   }
@@ -1421,6 +1468,7 @@ export class RecordingController implements ContextFollowerTarget {
   private async reserveRecordingOutput(
     output: CaptureSegmentOutput,
   ): Promise<CaptureSegmentOutput> {
+    await checkRecordingDirectory(output.recordingPath)
     const recordingPath = await reserveArtifactPath(output.recordingPath)
     return {
       ...output,

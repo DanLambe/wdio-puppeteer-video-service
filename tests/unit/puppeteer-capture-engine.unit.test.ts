@@ -1122,7 +1122,7 @@ describe('Puppeteer capture engine', () => {
     const runSerialized = vi.fn(async (task: () => Promise<void>) => task())
     const operations: CaptureWindowOperations = {
       runSerialized,
-      startRecording: vi.fn(async () => true),
+      startRecording: vi.fn(async () => {}),
       stopRecording: vi.fn(async () => {}),
     }
 
@@ -1130,7 +1130,10 @@ describe('Puppeteer capture engine', () => {
     await harness.engine.afterWindowCommand('closeWindow', operations)
     expect(operations.stopRecording).toHaveBeenCalledOnce()
     expect(operations.startRecording).toHaveBeenCalledOnce()
-    expect(harness.session.currentSegment).toBe(2)
+    expect(operations.startRecording).toHaveBeenCalledWith(
+      'tab-closed',
+      'window-1',
+    )
     expect(delay).toHaveBeenCalledWith(50)
 
     harness.session.setWindowHandle('window-2')
@@ -1138,7 +1141,10 @@ describe('Puppeteer capture engine', () => {
     await harness.engine.afterWindowCommand('switchWindow', operations)
     expect(operations.stopRecording).toHaveBeenCalledTimes(2)
     expect(operations.startRecording).toHaveBeenCalledTimes(2)
-    expect(harness.session.currentSegment).toBe(3)
+    expect(operations.startRecording).toHaveBeenLastCalledWith(
+      'switch-to-window',
+      'window-3',
+    )
 
     await harness.engine.afterWindowCommand('url', operations)
     expect(runSerialized).toHaveBeenCalledTimes(3)
@@ -1157,7 +1163,7 @@ describe('Puppeteer capture engine', () => {
     harness.session.setWindowHandle('window-1')
     const operations: CaptureWindowOperations = {
       runSerialized: async (task) => task(),
-      startRecording: vi.fn(async () => true),
+      startRecording: vi.fn(async () => {}),
       stopRecording: vi.fn(async () => {}),
     }
 
@@ -1180,6 +1186,33 @@ describe('Puppeteer capture engine', () => {
     expect(operations.startRecording).toHaveBeenCalledOnce()
   })
 
+  it('checks the active survivor after the close delay and labels a rejected close', async () => {
+    let remaining = ['window-1']
+    const delay = async () => {
+      remaining = []
+    }
+    const harness = createHarness({ clock: { ...systemClock, delay } })
+    harness.browser.getWindowHandles.mockImplementation(async () => remaining)
+    const operations: CaptureWindowOperations = {
+      runSerialized: async (task) => task(),
+      startRecording: vi.fn(async () => {}),
+      stopRecording: vi.fn(async () => {}),
+    }
+    await harness.engine.afterWindowCommand('closeWindow', operations)
+    expect(operations.startRecording).not.toHaveBeenCalled()
+
+    harness.browser.getWindowHandles.mockResolvedValue(['window-1'])
+    await harness.engine.afterWindowCommand(
+      'closeWindow',
+      operations,
+      'close-failed',
+    )
+    expect(operations.startRecording).toHaveBeenCalledExactlyOnceWith(
+      'close-failed',
+      'window-1',
+    )
+  })
+
   it.each(['closed-handle', 'enumeration-failure'] as const)(
     'waits for a usable window after close with %s',
     async (mode) => {
@@ -1195,7 +1228,7 @@ describe('Puppeteer capture engine', () => {
       }
       const operations: CaptureWindowOperations = {
         runSerialized: async (task) => task(),
-        startRecording: vi.fn(async () => true),
+        startRecording: vi.fn(async () => {}),
         stopRecording: vi.fn(async () => {}),
       }
       await harness.engine.afterWindowCommand('closeWindow', operations)
@@ -1213,7 +1246,7 @@ describe('Puppeteer capture engine', () => {
     await startCapture(harness, outputPath)
     const operations: CaptureWindowOperations = {
       runSerialized: async (task) => task(),
-      startRecording: vi.fn(async () => true),
+      startRecording: vi.fn(async () => {}),
       stopRecording: vi.fn(async () => {}),
     }
     await harness.engine.afterWindowCommand('closeWindow', operations)
@@ -1416,6 +1449,18 @@ describe('Puppeteer capture engine, deferred capture', () => {
     })
     return { plannedPath, result, spoolPath }
   }
+
+  it('refuses to create a spool through a linked work directory', async () => {
+    const tempDir = await createTempDir()
+    const other = await createTempDir()
+    const harness = createHarness()
+    await fs.symlink(other, path.join(tempDir, 'spool'), 'junction')
+    await expect(startSpooled(harness, tempDir)).rejects.toThrow(
+      'Refusing to spool',
+    )
+    expect(harness.startScreencast).not.toHaveBeenCalled()
+    expect(await fs.readdir(other)).toEqual([])
+  })
 
   it('spools to a new file in a created directory and reserves no output', async () => {
     const tempDir = await createTempDir()
@@ -1647,6 +1692,20 @@ describe('Puppeteer capture engine, deferred capture', () => {
       level: 'warn',
       message: 'promotion failed',
     })
+  })
+
+  it('refuses to promote a spool after its output root is replaced', async () => {
+    const base = await createTempDir()
+    const outputDir = path.join(base, 'video')
+    const peer = await createTempDir()
+    const harness = createHarness()
+    const { plannedPath } = await startSpooled(harness, outputDir)
+    await fs.rename(outputDir, path.join(base, 'original'))
+    await fs.symlink(peer, outputDir, 'junction')
+    await expect(
+      promotionPlanOf(harness)?.reserveOutput(plannedPath),
+    ).rejects.toThrow('not a plain directory')
+    expect(await fs.readdir(peer)).toEqual([])
   })
 
   it('reserves a promoted output the way a live start does by default', async () => {

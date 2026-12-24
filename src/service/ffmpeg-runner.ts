@@ -4,7 +4,7 @@ import { FFMPEG_TERMINATION_GRACE_MS } from './constants.js'
 import {
   FFMPEG_CLOSE_TIMEOUT_MS,
   FfmpegCloseUnconfirmedError,
-  hasFfmpegError,
+  FfmpegDiagnostics,
 } from './ffmpeg-outcome.js'
 import type { ServiceLogger } from './logging.js'
 import {
@@ -141,8 +141,9 @@ export const runFfmpeg = async (
   }
 
   return new Promise<boolean>((resolve, reject) => {
-    const stderr = new Utf8TailBuffer(32_768)
-    let stderrError = false
+    const stderr = options.errorOnly
+      ? new FfmpegDiagnostics(32_768)
+      : new Utf8TailBuffer(32_768)
     let settled = false
     let timeout: NodeJS.Timeout | undefined
     let stopReason: 'cancelled' | 'timeout' | undefined
@@ -236,9 +237,6 @@ export const runFfmpeg = async (
 
     const onDiagnostic = (chunk: Buffer): void => {
       stderr.append(chunk)
-      if (options.errorOnly) {
-        stderrError ||= hasFfmpegError(chunk)
-      }
     }
 
     const onProcessError = (error: Error): void => {
@@ -269,6 +267,16 @@ export const runFfmpeg = async (
       }
 
       const output = stderr.finish()
+      const stderrError = stderr instanceof FfmpegDiagnostics && stderr.hasError
+      if (
+        stderr instanceof FfmpegDiagnostics &&
+        stderr.ignoredLoaderWarnings > 0
+      ) {
+        options.log(
+          'debug',
+          `[WdioPuppeteerVideoService] Ignored dynamic loader warnings during ffmpeg ${options.operation} (${stderr.ignoredLoaderWarnings.toString()}).`,
+        )
+      }
       options.onResult?.({
         kind: 'exited',
         code,

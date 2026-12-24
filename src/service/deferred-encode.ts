@@ -16,6 +16,7 @@ import {
   type LinkFile,
   moveSpoolToFramesFile,
 } from './frames-file.js'
+import { checkRecordingDirectory } from './global-slot-directory.js'
 import type { ServiceLogger } from './logging.js'
 import { describeError } from './normalization.js'
 import {
@@ -135,8 +136,11 @@ type Attempt =
       readonly retryable: boolean
     }
 
+type FailedAttempt = Extract<Attempt, { ok: false }>
+
 // What one encode did while it held its slot.
 type SlotWork =
+  | { readonly directoryError: unknown }
   | { readonly reserveError: unknown }
   | { readonly outputPath: string; readonly result: SpoolEncodeResult }
 
@@ -221,8 +225,7 @@ export class DeferredEncoder {
     held: SpooledSegment,
     step: EncodeStep,
   ): Promise<DeferredEncodeOutcome> {
-    let last: Extract<Attempt, { ok: false }> | undefined
-    let outputPath: string | undefined
+    let last: FailedAttempt | undefined
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
       const stopped = this.describeStoppedStep(step)
       if (stopped) {
@@ -231,12 +234,12 @@ export class DeferredEncoder {
           failure: stopped,
           ok: false,
           outputBytes: last?.outputBytes ?? 0,
-          outputPath,
+          outputPath: last?.outputPath,
           retryable: false,
         }
         break
       }
-      const result = await this.attempt(held, step, outputPath)
+      const result = await this.attempt(held, step, last)
       if ('closeUnconfirmed' in result) {
         // Neither path is safe to inspect, publish, retry or move yet.
         await this.holdForManualRecovery(held.spool.path)
@@ -249,7 +252,6 @@ export class DeferredEncoder {
         return this.completeEncoded(held, result.outputPath)
       }
       last = result
-      outputPath = result.outputPath
       if (!result.retryable || attempt === MAX_ATTEMPTS) {
         break
       }
@@ -264,9 +266,9 @@ export class DeferredEncoder {
   private async attempt(
     held: SpooledSegment,
     step: EncodeStep,
-    reservedPath: string | undefined,
+    previous: FailedAttempt | undefined,
   ): Promise<Attempt> {
-    let outputPath = reservedPath
+    let outputPath = previous?.outputPath
     let run: FfmpegRunResult | undefined
     const runner: SpoolEncodeRunner = async (process) => {
       await this.ffmpeg.run(process.args, process.operation, {
@@ -287,15 +289,20 @@ export class DeferredEncoder {
     const encoded = await this.ffmpeg.withPostProcessSlot(
       SPOOL_ENCODE_OPERATION,
       async (): Promise<SlotWork> => {
-        if (outputPath === undefined) {
-          try {
-            // Reserved once the encode may run, not at capture start, so a
-            // discarded recording, or one still waiting for a slot, leaves no
-            // placeholder behind.
-            outputPath = await this.reserveOutput(held.segment.recordingPath)
-          } catch (error) {
-            return { reserveError: error }
+        try {
+          // Check again after slot waits, including retries with a reservation.
+          if (outputPath === undefined) {
+            await checkRecordingDirectory(held.segment.recordingPath)
+          } else {
+            await checkReservedDirectory(outputPath)
           }
+        } catch (error) {
+          return { directoryError: error }
+        }
+        try {
+          outputPath ??= await this.reserveOutput(held.segment.recordingPath)
+        } catch (error) {
+          return { reserveError: error }
         }
         return {
           outputPath,
@@ -312,18 +319,23 @@ export class DeferredEncoder {
       { signal: step.signal, waitMs: this.slotWaitMs(step) },
     )
     if (encoded === undefined) {
-      const outputBytes =
-        outputPath === undefined ? 0 : await this.sizeOf(outputPath)
       return {
         encoded: false,
         failure:
           this.describeStoppedStep(step) ??
           'no post-processing capacity was available in time',
         ok: false,
-        outputBytes,
+        outputBytes: previous?.outputBytes ?? 0,
         outputPath,
         retryable: false,
       }
+    }
+    if ('directoryError' in encoded) {
+      return failedOutputCheck(
+        encoded.directoryError,
+        outputPath,
+        previous?.failure,
+      )
     }
     if ('reserveError' in encoded) {
       return {
@@ -343,7 +355,17 @@ export class DeferredEncoder {
         outputPath: target,
       }
     }
-    const outputBytes = await this.sizeOf(target)
+    let outputBytes: number
+    try {
+      await checkReservedDirectory(target)
+      outputBytes = (await this.fileSystem.stat(target)).size ?? 0
+    } catch (error) {
+      return failedOutputCheck(
+        error,
+        target,
+        encoded.result.ok ? undefined : encoded.result.reason,
+      )
+    }
     if (encoded.result.ok && outputBytes > 0 && held.clean) {
       return { ok: true, outputPath: target }
     }
@@ -384,7 +406,7 @@ export class DeferredEncoder {
 
   private async keepFrames(
     held: SpooledSegment,
-    failed: Extract<Attempt, { ok: false }> | undefined,
+    failed: FailedAttempt | undefined,
   ): Promise<DeferredEncodeOutcome> {
     const outputPath = failed?.outputPath
     let partial: ActiveSegment | undefined
@@ -398,9 +420,13 @@ export class DeferredEncoder {
         transcode: false,
       }
     } else if (outputPath !== undefined) {
-      // The empty file that reserved the path is this worker's own.
+      // Recheck on every unlink, including retries after a Windows file lock.
       await removeFileWithRetry(
-        { clock: this.clock, fileSystem: this.fileSystem, log: this.log },
+        {
+          clock: this.clock,
+          fileSystem: { unlink: (file) => this.unlinkEmptyReservation(file) },
+          log: this.log,
+        },
         outputPath,
         'empty segment file',
       )
@@ -445,7 +471,16 @@ export class DeferredEncoder {
     }
   }
 
-  private moveToFramesFile(spool: UnencodedSpool): Promise<FramesFileMove> {
+  private async moveToFramesFile(
+    spool: UnencodedSpool,
+  ): Promise<FramesFileMove> {
+    // Reservation failure also takes this path. Do not move the spool into a
+    // replacement root while attempting to preserve the original frames.
+    try {
+      await checkRecordingDirectory(spool.plannedPath)
+    } catch (error) {
+      return { error }
+    }
     return moveSpoolToFramesFile({
       clock: this.clock,
       linkFile: this.linkFile,
@@ -499,12 +534,39 @@ export class DeferredEncoder {
     return Math.min(...limits)
   }
 
-  private async sizeOf(filePath: string): Promise<number> {
-    try {
-      return (await this.fileSystem.stat(filePath)).size ?? 0
-    } catch {
-      return 0
+  private async unlinkEmptyReservation(filePath: string): Promise<void> {
+    await checkReservedDirectory(filePath)
+    const entry = await fs.lstat(filePath)
+    if (!entry.isFile() || entry.size !== 0) {
+      throw new Error('The reserved output is no longer an empty file.')
     }
+    await this.fileSystem.unlink(filePath)
+  }
+}
+
+// The initial reservation can create a missing directory. Once reserved,
+// a missing or replaced directory means the name is no longer ours.
+const checkReservedDirectory = async (filePath: string): Promise<void> => {
+  if (!(await checkRecordingDirectory(filePath))) {
+    throw new TypeError('The reserved output directory is missing.')
+  }
+}
+
+const failedOutputCheck = (
+  error: unknown,
+  outputPath: string | undefined,
+  priorFailure: string | undefined,
+): FailedAttempt => {
+  const refused = error instanceof TypeError
+  const failure = `output check failed: ${describeError(error)}`
+  return {
+    encoded: false,
+    failure: priorFailure ? `${priorFailure} (${failure})` : failure,
+    ok: false,
+    outputBytes: 0,
+    // After a transient error, cleanup can revalidate the reservation.
+    outputPath: refused ? undefined : outputPath,
+    retryable: !refused && outputPath === undefined,
   }
 }
 

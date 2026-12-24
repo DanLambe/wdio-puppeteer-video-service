@@ -112,7 +112,23 @@ export class WdioPuppeteerVideoWorkerRuntime
       config === undefined
         ? undefined
         : validateLauncherWorkerConfiguration(config)
-    const resolvedConfiguration = resolveServiceConfiguration(options)
+    const directories = launcherContext?.directories
+    const resolvedConfiguration = resolveServiceConfiguration(
+      directories
+        ? {
+            ...options,
+            outputDir: directories.outputDir,
+            ...(directories.lockDir
+              ? {
+                  concurrency: {
+                    ...options.concurrency,
+                    lockDir: directories.lockDir,
+                  },
+                }
+              : {}),
+          }
+        : options,
+    )
     this._config = config
     this._hasExplicitLogLevel = resolvedConfiguration.hasExplicitLogLevel
     this._logLevel = resolvedConfiguration.logLevel
@@ -659,6 +675,17 @@ export class WdioPuppeteerVideoWorkerRuntime
     }
     if (this._followContexts) {
       await this._contextFollower.afterCommand(commandName, args, result, error)
+      return
+    }
+    // A rejected switch did not select a destination. Closing is different:
+    // beforeCommand stopped capture, so even a failed close needs a restart.
+    if (error !== undefined && error !== null) {
+      if (commandName === 'closeWindow') {
+        await this._recordingController.afterWindowCommand(
+          commandName,
+          'close-failed',
+        )
+      }
       return
     }
     await this._recordingController.afterWindowCommand(commandName)
