@@ -75,8 +75,8 @@ integration:
 npm install --save-dev @wdio/allure-reporter@10
 ```
 
-Upgrading from 1.x? The options are unchanged, but recording now follows the
-tab a WebDriver BiDi test drives; see
+Upgrading from 1.x? For stricter option checks and how recording follows
+the tab a WebDriver BiDi test drives, see
 [Migrating from 1.x to 2.0](./MIGRATION.md#migrating-from-1x-to-20). From 0.8,
 see [Migrating from 0.8 to 1.0](#migrating-from-08-to-10) first.
 
@@ -168,6 +168,139 @@ The directory holds the kept videos, `manifest.json` and `video-report.html`,
 which links the videos by relative path, so the downloaded artifact opens
 offline. The service removes its own working files when the run ends.
 
+### Failing CI When a Recording Is Missing
+
+WDIO's exit code covers the tests, not the recordings. WebdriverIO logs an error
+thrown by a service hook and carries on, so `failurePolicy: 'error'` puts the
+error in the log after cleanup but does not make a passing run exit non-zero. To
+fail the job, check `manifest.json` after the run. Save this as
+`verify-recordings.mjs` in the project that has the service installed:
+
+```js
+import { readFileSync, statSync } from 'node:fs'
+import path from 'node:path'
+import { validateVideoManifest } from 'wdio-puppeteer-video-service/manifest'
+
+const [outputDir = 'videos', minimumEntries = '1'] = process.argv.slice(2)
+// Tests your configuration leaves out: `filters` and `attempts: 'retries'`.
+const intendedSkips = new Set(['filtered', 'not-a-retry-attempt'])
+const problems = []
+
+const findFileProblem = (file, size) => {
+  try {
+    const stats = statSync(path.join(outputDir, file), { throwIfNoEntry: false })
+    if (!stats?.isFile() || stats.size === 0) {
+      return `${file} is missing, empty or not a file`
+    }
+    if (stats.size !== size) {
+      return `${file} has ${stats.size} bytes, but the manifest lists ${size}`
+    }
+  } catch (error) {
+    return `${file} cannot be checked: ${error.message}`
+  }
+}
+
+const checkEntry = ({ attempt, capture, processing, spec, test }) => {
+  const report = (problem) => {
+    problems.push(`${test?.name ?? spec} (attempt ${attempt}): ${problem}`)
+  }
+  const { decision, final, reason = 'no reason', segments } = capture
+  if (decision === 'failed') {
+    report(`capture failed: ${reason}`)
+  }
+  if (decision === 'skipped' && !intendedSkips.has(reason)) {
+    report(`not recorded: ${reason}`)
+  }
+  // Separate from the capture: a failed merge or transcode keeps the original,
+  // so its capture is still 'recorded'. 'pending' work never finished.
+  if (['failed', 'pending'].includes(processing.outcome)) {
+    report(`processing ${processing.outcome}: ${processing.reason ?? 'no reason'}`)
+  }
+  // A video in one piece is listed both as a segment and as the final file.
+  const files = new Map(
+    [...segments, ...(final ? [final] : [])].map((file) => [file.path, file.size]),
+  )
+  if (decision === 'recorded' && files.size === 0) {
+    report('no video is listed')
+  }
+  for (const [file, size] of files) {
+    const problem = findFileProblem(file, size)
+    if (problem) {
+      report(problem)
+    }
+  }
+}
+
+const minimum = Number(minimumEntries)
+if (!Number.isSafeInteger(minimum) || minimum < 1) {
+  problems.push(
+    `usage: node verify-recordings.mjs [outputDir] [minimumEntries], where minimumEntries is a whole number from 1, not "${minimumEntries}"`,
+  )
+}
+
+let manifest
+try {
+  manifest = JSON.parse(readFileSync(path.join(outputDir, 'manifest.json'), 'utf8'))
+  problems.push(...validateVideoManifest(manifest).errors)
+} catch (error) {
+  problems.push(`manifest.json cannot be read: ${error.message}`)
+}
+if (problems.length === 0) {
+  if (manifest.runs.length !== 1) {
+    problems.push(`expected one run, found ${manifest.runs.length}`)
+  }
+  const entries = manifest.runs.flatMap((run) => run.entries)
+  if (entries.length < minimum) {
+    problems.push(`expected ${minimum} entries, found ${entries.length}`)
+  }
+  if (manifest.runs.some((run) => run.diagnostics?.length > 0)) {
+    problems.push('some manifest entries were lost')
+  }
+  entries.forEach(checkEntry)
+}
+for (const problem of problems) {
+  console.error(problem)
+}
+process.exitCode = problems.length > 0 ? 1 : 0
+```
+
+Run it in its own step, so a failing test step still fails the job and the
+recordings are checked either way:
+
+```yaml
+- name: Run tests
+  id: tests
+  run: npx wdio run wdio.conf.ts
+- name: Check recordings
+  if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+  run: node verify-recordings.mjs videos 12
+```
+
+In a single shell step, keep the tests' own exit code:
+
+```bash
+tests=0; npx wdio run wdio.conf.ts || tests=$?
+recordings=0; node verify-recordings.mjs videos 12 || recordings=$?
+exit $(( tests != 0 ? tests : recordings ))
+```
+
+- **Use a new `outputDir` for each run**, or delete it first. The manifest keeps
+  earlier runs, and an old one would otherwise stand in for a run that recorded
+  nothing. To share a directory, select your run by its `id` instead of
+  requiring exactly one.
+- **The second argument is the fewest entries you expect**, 1 if you leave it
+  out. An empty or invalid value fails the check. There is one entry per test
+  attempt, or per recording with `scope: 'spec'`. Workers that never start
+  the service, such as those on non-Chromium browsers, write none, so only this
+  number shows that they are missing.
+- **Discarded recordings and the two listed skips pass.** Any other skip, such
+  as a browser without a CDP endpoint, is a problem.
+- **Files are compared by size, not decoded.** That finds a missing or
+  shortened video, not one with damaged contents.
+- **It does not see reporter or Allure errors.** A failed HTML report or
+  attachment is only logged. Check that `video-report.html` exists if you
+  depend on it.
+
 ## Prerequisites
 
 - Node.js 26.12.1 or newer, or Node.js 24.22.1 through 24.x. CI targets the latest 26.x and checks compatibility on the latest 24.x.
@@ -176,6 +309,11 @@ offline. The service removes its own working files when the run ends.
 - Puppeteer Core `>=25.0.2 <26`
 - A Chromium-based browser session (Chrome or Edge)
 - FFmpeg supplied by the environment
+
+The worker and reporter recognize Chromium settings in flat capabilities and
+W3C `alwaysMatch`. Put the browser name or vendor options there if you use
+`firstMatch`. The service cannot predict which alternative the driver will
+select. It checks the negotiated browser again at startup and after a reload.
 
 FFmpeg is resolved in this order:
 
@@ -187,7 +325,7 @@ FFmpeg is resolved in this order:
    project
 
 FFmpeg 4.4 (Ubuntu 22.04's package) and later are supported; release
-validation covers 4.4 and the bundled `ffmpeg-static` build. Recordings are
+validation covers 4.4, the `ffmpeg-static` build and Ubuntu 26.04's package. Recordings are
 VP9 in 4:2:0 color (`yuv420p`), the profile browsers, Safari and hardware
 decoders all play.
 
@@ -200,10 +338,16 @@ If needed, install it with `npm install --global corepack@0.37.0`.
 
 Top-level options:
 
-- `outputDir` (default `'videos'`): generated artifact directory.
+- `outputDir` (default `'videos'`) sets the artifact directory. The service
+  and reporter trim surrounding whitespace. The service checks each directory
+  name against a limit of 255 UTF-16 code units on Windows or 255 UTF-8 bytes
+  on other platforms. An existing `outputDir` or external `concurrency.lockDir`
+  can be a symlink or Windows junction. The launcher resolves the target at
+  startup and shares it with workers. Use plain directories beneath it,
+  including for custom lock paths inside `outputDir`.
 - `profile` (`'default' | 'parallel' | 'ci'`, default `'default'`): grouped preset. Explicit values always win.
 - `logLevel` (`'trace' | 'debug' | 'info' | 'warn' | 'error' | 'silent'`): inherits WDIO when omitted, with a `'warn'` fallback.
-- `failurePolicy` (`'warn' | 'error'`, default `'warn'`): recording, post-processing, manifest, report, and integration failures warn or throw only after applicable cleanup finishes and recoverable source media is preserved.
+- `failurePolicy` (`'warn' | 'error'`, default `'warn'`): recording, post-processing, manifest, report, and integration failures warn or throw only after applicable cleanup finishes and recoverable source media is preserved. WebdriverIO logs an error thrown by a service hook without changing its exit code, so `'error'` alone does not fail a passing run; see [Failing CI When a Recording Is Missing](#failing-ci-when-a-recording-is-missing).
 
 `recording`:
 
@@ -228,7 +372,10 @@ Top-level options:
 `processing`:
 
 - `format` (`'webm' | 'mp4'`, default `'webm'`).
-- `mp4Mode` (`'auto' | 'direct' | 'transcode'`, default `'auto'`).
+- `mp4Mode` (`'auto' | 'direct' | 'transcode'`, default `'auto'`). For WebM,
+  leave this at `'auto'` and keep `transcode.enabled` off. For MP4, `'auto'`
+  probes for direct support unless `transcode.enabled: true` forces a transcode.
+  `'transcode'` always transcodes. `'direct'` rejects `transcode.enabled: true`.
 - `timing` (`'after-test' | 'after-worker'`, default `'after-test'`; `'after-worker'` on the `ci` profile). The Allure integration requires `'after-test'`, so `profile: 'ci'` plus `integrations.allure` is rejected at startup unless `timing` is set back.
 - `ffmpeg.path` and `ffmpeg.timeoutMs` (default `0`, which disables the processing timeout). Retained-video metadata inspection is always bounded to 5 seconds, or this timeout when it is shorter and positive.
 - `transcode.enabled` (default `false`), `deleteOriginal` (default `true`), and optional `ffmpegArgs`. Transcoding defaults to `-preset veryfast -crf 23` in every profile. The `ci` profile adds `-crf 28` for smaller artifacts and `-threads 1` so concurrent transcodes do not each claim every core. `ffmpegArgs` is appended last, so anything set there wins.
@@ -281,24 +428,38 @@ timeout. Directory-creation failures fail immediately with the path and cause.
 `artifacts.naming`:
 
 - `style` (`'test' | 'test-full' | 'session' | 'session-full'`, default `'test'`).
-- `maxLength` (default `180` on Windows and `255` elsewhere). The service also
-  writes files whose names add up to 76 characters to a segment's name, such as
-  the temporary file a transcode or merge writes before publishing, and every
-  one of them must fit the file system's 255-character limit. So the test's
-  part of a name is at most 179 characters whatever `maxLength` allows, and a
-  longer title is shortened as `overflow` says.
-- `overflow` (`'truncate' | 'session'`, default `'truncate'`).
+- `maxLength` limits the ordinary segment filename, including its part number
+  and extension. The minimum is `30` and the default is `180` on Windows and
+  `255` elsewhere. The service caps the shared part of the name at 179
+  characters so collision suffixes and temporary files fit in 255 characters.
+  On Windows it may shorten names further to keep full paths within 259
+  characters, including nested spool paths for deferred and automatic encoding.
+  If even compact names exceed this target, use a shorter `outputDir` on
+  systems without long path support.
+- `overflow` (`'truncate' | 'session'`, default `'truncate'`). When the sanitized
+  title would exceed the available space, `'truncate'` shortens it and
+  `'session'` drops the title in favor of the session token and test hash.
 
 `integrations.allure`:
 
 - Presence enables lazy loading of the optional `@wdio/allure-reporter` peer.
 - `attach` (`'failures' | 'retained'`, default `'failures'`) attaches failed-test media only or every retained recording.
-- `maxBytes` optionally skips an individual attachment exceeding the configured byte size. There is no default cap, so every eligible recording is attached. Each attachment is read into memory whole, because the Allure reporter accepts attachment content as a buffer rather than a stream, so on CI set `maxBytes` to a size the runner can hold — the example above uses `25000000`. An oversize attachment is skipped with a warning; its recording is still retained on disk and still listed in the manifest and the static report.
+- `maxBytes` optionally skips an individual attachment exceeding the configured byte size. There is no default cap, so every eligible recording is attached. Each attachment is read into memory whole, because the Allure reporter accepts attachment content as a buffer rather than a stream, so on CI set `maxBytes` to a size the runner can hold, as in the example below. An oversize attachment is skipped with a warning; its recording is still retained on disk and still listed in the manifest and the static report.
 - Requires `recording.scope: 'test'` and `processing.timing: 'after-test'`. Spec-scoped and after-worker configurations are rejected before browser startup because the final media would not be available while the correct Allure test is active.
 - Attachment errors warn by default. `failurePolicy: 'error'` raises them only after recording cleanup finishes.
 - Attachments use `video/webm` or `video/mp4` according to the retained file. The normal Allure reporter must also be present in WDIO's `reporters` list.
 
 ```typescript
+services: [
+  [
+    'puppeteer-video',
+    {
+      outputDir: 'videos',
+      // Skip attachments over 25 MB.
+      integrations: { allure: { attach: 'failures', maxBytes: 25_000_000 } },
+    },
+  ],
+],
 reporters: [
   'spec',
   ['allure', { outputDir: 'allure-results' }],
@@ -313,13 +474,21 @@ Unknown integrations are rejected instead of being silently ignored.
 - `attempts: 'retries'` skips first-attempt capture.
 - `retain: 'retries'` keeps retry-attempt artifacts, including a retry that passes.
 - `retain: 'all'` keeps every captured artifact.
-- A discarded entity's final raw capture is deleted before optional transcode or
-  merge work. A segment closed earlier by a window change is processed normally
-  because the entity's final result is not yet known.
+- A window change closes the current segment and holds it until the test or
+  spec recording ends. Discarded recordings skip optional transcodes and
+  merges. For retained recordings, `processing.timing` determines whether
+  those operations run at finalization or at worker shutdown.
 - Retry context is passed from the launcher to each worker through WDIO's
   configuration boundary; no retry-state files are written to the artifact
   directory.
-- `scope: 'spec'` records one artifact per spec and uses the aggregate spec result.
+- `scope: 'spec'` groups consecutive eligible tests or scenarios into one
+  recording. A filtered entity or a first attempt under `attempts: 'retries'`
+  ends the current recording before that entity runs. It gets a separate
+  skipped capture in the manifest. The next eligible entity starts a new
+  recording. Retention uses the results and retries in each recording.
+- Cucumber filters use the scenario's pickle tags (including inherited tags)
+  and feature URI. Filters control when the service records at framework hook
+  boundaries. They cannot redact content left on screen when recording resumes.
 - With `capture.encoding: 'deferred'`, or `'auto'` for a recording that may be
   discarded, a discarded recording's frames are deleted unencoded, and a kept
   one is encoded when its test ends. `'auto'` decides when the recording
@@ -426,8 +595,10 @@ and are not options.
   spool's volume is read when a segment starts and after each further 16 MiB
   it spools. Below 2 GiB the segment continues as live encoding and the
   recording's later segments start live; below 512 MiB a segment that is still
-  spooling stops capture and the recording is reported as incomplete. A reading
-  that fails is ignored. This is a sample, not a reservation: workers can each
+  spooling stops capture and the recording is reported as incomplete. The
+  512 MiB floor does not apply while a segment is replaying its spool into a live
+  encoder: until the replay catches up, the spool can keep growing on the low
+  disk, up to the 1 GiB limit. A reading that fails is ignored. This is a sample, not a reservation: workers can each
   spend the same free space, and a segment that continues as live encoding
   still writes its video to the same disk. An output that cannot be written
   (`ENOSPC`) is reported as incomplete too.
@@ -454,6 +625,9 @@ the test drives:
   `browser.newWindow()` or `browser.browsingContexts()`, moves recording to
   that tab.
 - `browser.switchToWindow(handle)` moves recording to that window.
+- `browser.refresh()` follows WebdriverIO's current window. A held
+  `tab.refresh()` follows that tab, even when a different window is current.
+  Closing a held tab leaves the other tabs available for subsequent commands.
 - Element-free Classic commands, such as `browser.keys()`, act on WebdriverIO's
   current window, and recording follows them there.
 - A frame is recorded as part of its tab.
@@ -612,6 +786,23 @@ without mixing worker journals. Existing valid run records are retained whenever
 the manifest is aggregated; the service does not prune old runs, so archive or
 remove `manifest.json` when a long-lived `outputDir` should start a new history.
 
+The manifest stores the configured `processing.timing` even for skipped
+captures and recordings that need no processing. An operation describes work
+actually queued or performed. A successful merge followed by an MP4 transcode
+reports `merge`. If the transcode fails, it reports `transcode`. A pending
+outcome indicates deferred work still outstanding.
+
+Check both `capture.decision` and `processing.outcome`. If a merge or
+transcode fails but the complete recording survives, the capture stays
+`recorded` and processing is `failed`. An incomplete recording or a missing,
+empty or unreadable required part leaves the capture `failed`, even when
+some segments survive. Both processing timings use these rules.
+
+Invalid journal updates to tool versions produce diagnostics. An invalid run
+(such as a negative exit code) prevents publication and leaves the previous
+manifest and worker journals in place. A journal cleanup warning after
+publication means the new manifest is already available.
+
 Each segment records which browser tab or window it filmed as an optional
 `tab`: an `ordinal` that numbers the recording's tabs from 1 in the order it
 first used them, a `reason` the segment started there, and a `contextHash`.
@@ -652,14 +843,19 @@ merged. The default
 fail the test. With `'error'`, the failure is raised after manifest
 finalization and recording cleanup.
 
-In a WebDriver BiDi session, a tab the test drives but whose recording cannot
-start is a gap in the recording, reported the same way. A tab gets at most two
+In both Classic and WebDriver BiDi sessions, a tab the test drives but whose
+recording cannot start is a gap in the recording, reported the same way.
+In BiDi, a tab gets at most two
 consecutive attempts to start recording. Switching to another tab and back does
 not reset that count; a recording that starts does, as does the next test. While the
 test drives a tab that cannot be recorded, no other tab is filmed in its place.
 Segments recorded before and after the gap are kept, and a later successful
 segment does not clear the failure. A `switchToWindow` the browser rejects is
 not a gap, because the test never left its window.
+In a Classic session, `switchWindow` with a URL, title or window name visits
+each tab until one matches. A tab it passes through counts as driven, so a
+failed start there is a gap even if the matching tab records normally. Pass a
+window handle to switch directly.
 
 WebdriverIO's `parallelMode` (`mochaOpts` or `cucumberOpts`, with
 `'wdio:experimentalBiDiCommands': true`) runs a spec file's tests at the same
@@ -734,6 +930,15 @@ counts shared files once. When a recording used more than one segment, each vide
 labelled with its tab, such as "Tab 2 · test command". A merged video lists its
 tab sequence, such as "Tabs 1 → 2 → 1".
 
+Failed Mocha `afterEach` and `after` hooks appear in the report diagnostics.
+They leave individual test results and video associations intact. Error
+details and search text omit terminal colors.
+
+Each outcome uses its worker's recording ID. A skipped test whose recording
+hook never ran has no video, even when another test has the same title.
+Older fragments without a binding can still match by title. Ambiguous
+matches appear in diagnostics. Media links must resolve inside `outputDir`.
+
 ```typescript
 import WdioPuppeteerVideoReporter from 'wdio-puppeteer-video-service/reporter'
 
@@ -779,7 +984,7 @@ incompatible build falls back to WebM capture plus H.264 transcode.
 ## Parallel Performance Tuning
 
 - Use `recording.attempts: 'retries'` and `recording.retain: 'retries'` to reduce capture work.
-- Use `recording.scope: 'spec'` when one artifact per spec is sufficient.
+- Use `recording.scope: 'spec'` to share a recording across consecutive eligible tests. Exclusions and session reloads split it.
 - Set `capture.framePriming: false` or `recording.windowChanges: 'ignore'` to reduce capture churn when those tradeoffs are acceptable.
 - Limit recorders with `concurrency.maxRecordingsPerProcess` and `maxRecordingsGlobal`.
 - Use `concurrency.startMode: 'fast-fail'` to bound contention waits.
@@ -936,20 +1141,21 @@ The repository uses an ephemeral two-origin fixture server; E2E runs never
 depend on a public website. Fixtures cover static and animated pages, same- and
 cross-origin frames, dialogs, viewport changes, tabs, and target closure.
 
-- `npm run test:e2e:both`: multipart and merged Mocha runs in WebDriver BiDi, including tab following with decoded per-segment colors. `test:e2e:classic` runs the window-switching suite under classic WebDriver, `test:e2e:merge-kept` merges while keeping the segments, and `test:e2e:edge` runs the BiDi suite on Edge.
+- `npm run test:e2e:both`: multipart and merged Mocha runs in WebDriver BiDi, including tab following with decoded per-segment colors. `test:e2e:classic` runs the window-switching suite under classic WebDriver, `test:e2e:merge-kept` merges while keeping the segments, and `test:e2e:edge` runs the BiDi suite on Edge. `test:e2e:experimental` runs it with `'wdio:experimentalBiDiCommands': true`, without two tests that WebdriverIO itself fails there. Set `WDIO_FORCE_TARGET_MISS=1` to make every page lookup by target ID fail, so each tab is found by its marker.
 - `npm run test:e2e:parallel`: `parallelMode` (`contexts` and `userContexts`) in Mocha and Cucumber is reported as skipped, not recorded.
 - `npm run test:e2e:faults`: an injected capture-start failure on a driven tab leaves the recording `failed` with `capture-incomplete`.
 - `npm run test:e2e:frameworks`: Jasmine and Cucumber runs.
 - `npm run test:e2e:capture`: Chrome BiDi/classic, exact crop/scale dimensions, speed duration, viewport restoration, static-page priming, Edge smoke, bounded capture width, decoded-pixel crop region, and retained-file metadata checks.
 - `npm run test:e2e:capture:metadata`: high-DPI, odd-size fractional scaling, H264 padding, and custom-filter dimensions compared with Manifest v1.
-- `npm run test:e2e:advanced`: retry policies, spec scope, window changes, naming, deferred merge, filters, retention, global concurrency, and FFmpeg failure preservation.
+- `npm run test:e2e:advanced`: retry policies, spec scope, window changes, naming, deferred merge, filters, retention, global concurrency, and FFmpeg failure preservation. Set `WDIO_CAPTURE_ENCODING` to `auto` or `deferred` to run a mode with that encoding, and `WDIO_SPOOL_PROMOTE_BYTES` to a small number of bytes to continue its spools as live encoding.
 - Advanced retry mode also opens the generated report through `file://` with network access disabled and verifies filtering, CSP, and actual video playback.
 - `npm run test:consumer`: builds declarations and compiles an ESM package consumer.
 - `npm run test:consumer:e2e`: installs a tarball into a fresh consumer with normal peer resolution, then verifies package-name WDIO registration, decoded media, Manifest v1, the HTML report, and Allure attachments. Under BiDi it also follows a held tab and checks which tab each segment shows. Use `-- --peers minimum --protocol bidi` (or `latest` / `classic`) to select the compatibility leg, and `--priming off` to record without frame priming, as the `ci` profile does. The existing peer-free import check remains separate.
 - `npm run test:coverage`: runs the deterministic unit/integration suite with
   96% statements and lines, 95% functions, and a 93% branch gate.
 - `npm run package:check`: validates the compiled tarball with publint, Are the Types Wrong, and a peer-free ESM consumer install.
-- `npm run release:check`: combines lint, typecheck, coverage, package, and validated CycloneDX SBOM gates.
+- `npm run test:integration:spool-recovery` verifies that orphaned recordings can be recovered with FFmpeg.
+- `npm run release:check` runs lint, type checks, coverage, recorder, spool recovery, report and pipeline integration tests, package checks and CycloneDX SBOM validation.
 
 Every generated artifact is decoded with FFmpeg and checked for container,
 codec, dimensions, duration, frame count, and corruption. CI fails when FFmpeg

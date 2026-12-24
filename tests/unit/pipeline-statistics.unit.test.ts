@@ -292,6 +292,14 @@ describe('tab switching budgets', () => {
       crossingP95Ms: 1_400,
     })
   })
+  it('reports the median crossing without judging it', () => {
+    const [comparison] = compareSwitching(switchingRuns(2, () => 1_000))
+    expect(comparison).toMatchObject({ status: 'pass', crossingP50Ms: 900 })
+    expect(comparison).toHaveProperty('budget', {
+      crossingP95Ms: 1_000,
+      sameTabMs: 20,
+    })
+  })
   it('applies each shape its own budget', () => {
     const runs = switchingRuns(4, () => 1_600)
     expect(compareSwitching(runs)[0]?.status).toBe('pass')

@@ -6,10 +6,29 @@ import {
   nodeDiskSpace,
   nodeFileSystem,
   nodeProcess,
+  readPlainFileSnapshot,
   systemClock,
 } from '../../src/service/boundaries.js'
 
 describe('service runtime boundaries', () => {
+  it('rejects a non-file opened after lstat without reading or retrying it', async () => {
+    const filePath = import.meta.filename
+    const handle = await nodeFileSystem.openRead(filePath)
+    const read = vi.spyOn(handle, 'readFile')
+    const close = vi.spyOn(handle, 'close')
+    vi.spyOn(handle, 'stat').mockResolvedValue(
+      await nodeFileSystem.lstat(path.dirname(filePath)),
+    )
+    await expect(
+      readPlainFileSnapshot(filePath, {
+        ...nodeFileSystem,
+        openRead: async () => handle,
+      }),
+    ).rejects.toThrow(TypeError)
+    expect(read).not.toHaveBeenCalled()
+    expect(close).toHaveBeenCalledOnce()
+  })
+
   it('delegates clock and microtask operations to Node', async () => {
     vi.useFakeTimers()
     try {
@@ -65,7 +84,12 @@ describe('service runtime boundaries', () => {
       await handle.writeFile('boundary')
       await handle.close()
 
-      await expect(nodeFileSystem.readText(filePath)).resolves.toBe('boundary')
+      const reader = await nodeFileSystem.openRead(filePath)
+      try {
+        await expect(reader.readFile('utf8')).resolves.toBe('boundary')
+      } finally {
+        await reader.close()
+      }
       await expect(nodeFileSystem.stat(filePath)).resolves.toMatchObject({
         mtimeMs: expect.any(Number),
       })

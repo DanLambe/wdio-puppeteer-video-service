@@ -22,10 +22,14 @@ export const readCaptureEncoding = (): CaptureEncoding | undefined => {
   return encoding
 }
 
-/** A results-directory suffix that keeps each encoding's artifacts apart. */
+/**
+ * A results-directory suffix that keeps each encoding's artifacts apart, and
+ * those of a run with a tiny spool promote limit.
+ */
 export const captureEncodingSuffix = (): string => {
   const encoding = readCaptureEncoding()
-  return encoding ? `-${encoding}` : ''
+  const promoted = process.env.WDIO_SPOOL_PROMOTE_BYTES ? '-promoted' : ''
+  return `${encoding ? `-${encoding}` : ''}${promoted}`
 }
 
 /**

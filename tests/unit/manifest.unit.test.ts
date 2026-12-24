@@ -107,6 +107,40 @@ const firstEntry = (run: Record<string, unknown>): Record<string, unknown> => {
 }
 
 describe('manifest v1 validator', () => {
+  it.each([
+    '.',
+    './video.webm',
+    'videos/./video.webm',
+    'videos//video.webm',
+    'videos/',
+    'a\u0000.webm',
+    'a\n.webm',
+    'a\u007f.webm',
+  ])(
+    'rejects non-normalized paths %j in both media and diagnostics',
+    (value) => {
+      const manifest = clone()
+      const run = firstRun(manifest)
+      const capture = firstEntry(run).capture as Record<string, unknown>
+      firstRecord(capture.segments).path = value
+      firstRecord(run.diagnostics).journal = value
+      expect(validateVideoManifest(manifest).errors).toEqual([
+        '$.runs[0].entries[0].capture.segments[0].path must be a normalized relative path',
+        '$.runs[0].diagnostics[0].journal must be a normalized relative path',
+      ])
+    },
+  )
+
+  it('keeps normalized v1 paths with dot-prefixed folders and Unicode readable', () => {
+    const manifest = clone()
+    const capture = firstEntry(firstRun(manifest)).capture as Record<
+      string,
+      unknown
+    >
+    firstRecord(capture.segments).path = '.previous runs/試験 1.2.webm'
+    expect(isVideoManifest(manifest)).toBe(true)
+  })
+
   it('accepts ISO timestamps without milliseconds and with timezone offsets', () => {
     const manifest = clone()
     manifest.generatedAt = '2026-07-18T12:00:00Z'
@@ -396,6 +430,8 @@ describe('manifest v1 validator', () => {
   })
 
   it.each([
+    '   ',
+    'dir/   /clip.webm',
     '/rooted.webm',
     'C:/private.webm',
     'C:private.webm',

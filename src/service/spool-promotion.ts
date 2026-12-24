@@ -102,8 +102,8 @@ export class SpoolPromotion {
 
   /**
    * Cancels a promotion that has not switched: no further byte is replayed and
-   * no switch can follow, from this call on, and none will start. Resolves once the encoder has been aborted and what
-   * promotion created removed, or, after the switch, once the spool is gone.
+   * no switch can follow. Resolves after abort and cleanup of any output the
+   * encoder released, or, after the switch, once the spool is gone.
    */
   async cancel(): Promise<void> {
     if (this.currentState === 'spooling' || this.currentState === 'replaying') {
@@ -116,9 +116,12 @@ export class SpoolPromotion {
   private async run(): Promise<void> {
     let encoder: EncoderSink | undefined
     try {
-      encoder = await this.replayIntoEncoder()
+      encoder = await this.openEncoder()
+      if (encoder) {
+        await this.replayIntoEncoder(encoder)
+      }
     } catch (error) {
-      await this.giveUp(error, undefined)
+      await this.giveUp(error, encoder)
       return
     }
     if (this.hasSwitched && encoder) {
@@ -128,9 +131,7 @@ export class SpoolPromotion {
     await this.giveUp(undefined, encoder)
   }
 
-  // Resolves the encoder once it has taken over, or while cancelled the one
-  // that was started (to be aborted); throws if it cannot.
-  private async replayIntoEncoder(): Promise<EncoderSink | undefined> {
+  private async openEncoder(): Promise<EncoderSink | undefined> {
     const output = await this.plan.reserveOutput(this.plan.plannedPath)
     this.reservedPath = output
     if (this.currentState !== 'replaying') {
@@ -145,31 +146,41 @@ export class SpoolPromotion {
       crop,
     )
     const spawnProcess = this.dependencies.spawnProcess ?? spawnFfmpegEncoder
-    const encoder = new EncoderSink(
+    return new EncoderSink(
       spawnProcess(this.plan.ffmpegPath, args),
       this.dependencies,
       true,
     )
-    try {
-      await this.until(encoder.ready, encoder)
-      encoder.markStarted()
-      const file = await fs.open(this.spool.spool.path, 'r')
-      try {
-        await this.replay(file, encoder)
-      } finally {
-        await file.close().catch(() => undefined)
-      }
-    } catch (error) {
-      await encoder.abort()
-      throw error
-    }
-    if (!this.hasSwitched) {
-      await encoder.abort()
-    }
-    return encoder
   }
 
-  private async replay(file: fs.FileHandle, encoder: EncoderSink) {
+  private async replayIntoEncoder(encoder: EncoderSink): Promise<void> {
+    // Observe cancellation and failure once. Each drain or flush only borrows
+    // a removable listener, even if the same encoder replays a large spool.
+    const stop = new AbortController()
+    const interrupted = Promise.race([
+      this.cancelSignal.promise,
+      encoder.failed,
+    ])
+    void interrupted.then(() => stop.abort())
+    await Promise.race([encoder.ready, interrupted])
+    if (this.currentState !== 'replaying') {
+      return
+    }
+    encoder.throwIfFailed()
+    encoder.markStarted()
+    const file = await fs.open(this.spool.spool.path, 'r')
+    try {
+      await this.replay(file, encoder, stop.signal)
+    } finally {
+      await file.close().catch(() => undefined)
+    }
+  }
+
+  private async replay(
+    file: fs.FileHandle,
+    encoder: EncoderSink,
+    signal: AbortSignal,
+  ) {
     const { spool } = this
     let offset = 0
     while (this.currentState === 'replaying') {
@@ -188,11 +199,11 @@ export class SpoolPromotion {
           this.currentState === 'replaying' &&
           !encoder.write(chunk.subarray(0, bytesRead))
         ) {
-          await this.until(encoder.waitForDrain(), encoder)
+          await encoder.waitForDrain(signal)
         }
       } else if (spool.failure !== undefined) {
         throw new Error(spool.failure)
-      } else if (spool.isClosed) {
+      } else if (spool.isClosed || !spool.writable) {
         throw new Error('The frame spool closed during the replay.')
       } else if (spool.bytesBuffered === 0) {
         // Everything on disk is with FFmpeg and nothing is waiting to reach
@@ -200,31 +211,25 @@ export class SpoolPromotion {
         this.currentState = 'live'
         this.switchTo(encoder)
       } else {
-        await this.until(spool.waitForFlush(), encoder)
+        await spool.waitForFlush(signal)
       }
     }
   }
 
-  // Waits for `task`, ending early if the promotion is cancelled or the
-  // encoder fails first.
-  private async until(task: Promise<void>, encoder: EncoderSink) {
-    await Promise.race([
-      task,
-      this.cancelSignal.promise,
-      encoder.failed.then((error) => {
-        throw error
-      }),
-    ])
-    this.throwIfEncoderFailed(encoder)
-  }
-
   private throwIfEncoderFailed(encoder: EncoderSink): void {
-    if (this.currentState === 'replaying' && encoder.failure !== undefined) {
+    encoder.throwIfFailed()
+    if (encoder.failure !== undefined) {
       throw new Error(encoder.failure)
+    }
+    const { stderrError, diagnostic } = encoder.result
+    if (stderrError) {
+      throw new Error(
+        `FFmpeg reported an error during the replay${diagnostic ? `: ${diagnostic}` : '.'}`,
+      )
     }
   }
 
-  // The encoder never took over: its output goes, and the spool stays.
+  // The encoder never took over. Leave its output alone unless it released it.
   private async giveUp(
     error: unknown,
     encoder: EncoderSink | undefined,
@@ -236,7 +241,12 @@ export class SpoolPromotion {
     }
     const output = this.reservedPath
     this.reservedPath = undefined
-    if (output !== undefined) {
+    const uncertain = encoder?.result.closeUnconfirmed
+    if (uncertain) {
+      this.plan.warn(
+        `[WdioPuppeteerVideoService] ${uncertain.message} Preserved the promoted output at ${output ?? this.plan.plannedPath}.`,
+      )
+    } else if (output !== undefined) {
       await this.plan.remove(output, 'unused promoted recording output')
     }
     if (!cancelled) {

@@ -8,6 +8,7 @@ import {
   systemClock,
 } from '../../src/service/boundaries.js'
 import { RECORDER_STOP_TIMEOUT_MS } from '../../src/service/constants.js'
+import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
 import {
   EncoderSink,
   type SpoolFileStream,
@@ -621,6 +622,61 @@ const settle = (): Promise<void> =>
   new Promise((resolve) => setImmediate(resolve))
 
 describe('screencast recorder timeline under a stalled encoder', () => {
+  it.each(['write', 'drain'] as const)(
+    'marks an unexpected %s failure incomplete, releases frames and settles stop',
+    async (stage) => {
+      const ffmpeg = createStalledFfmpeg()
+      const run = await startRecorder({}, 100, ffmpeg)
+      const error = new Error('writer failed')
+      const failure =
+        stage === 'write'
+          ? vi
+              .spyOn(EncoderSink.prototype, 'write')
+              .mockImplementationOnce(() => {
+                throw error
+              })
+          : vi
+              .spyOn(EncoderSink.prototype, 'waitForDrain')
+              .mockRejectedValueOnce(error)
+      try {
+        run.frame('second', 101)
+        run.frame('third', 102)
+        await settle()
+        expect(run.recorder.incompleteReason).toContain('writer failed')
+        expect(run.recorder.queueStats).toMatchObject({
+          pendingBytes: 0,
+          pendingBlocks: 0,
+        })
+        expect(run.session.listenerCount('Page.screencastFrame')).toBe(0)
+      } finally {
+        failure.mockRestore()
+        ffmpeg.release()
+        await run.recorder.stop({ tailFrame: false })
+      }
+      expect(run.recorder.incompleteReason).toContain('writer failed')
+    },
+  )
+
+  it('reports a broken encoder input even if the child later exits successfully', async () => {
+    const run = await startRecorder()
+    run.child.stdin?.emit('error', new Error('EPIPE during write'))
+    await run.recorder.stop({ tailFrame: false })
+    expect(run.recorder.incompleteReason).toContain('EPIPE during write')
+  })
+
+  it('reports a stalled input that closes without an error before stop ends it', async () => {
+    const run = await startRecorder({}, 100, createStalledFfmpeg())
+    run.frame('second', 101)
+    run.child.stdin?.destroy()
+    await settle()
+    const stopping = run.recorder.stop({ tailFrame: false })
+    await settle()
+    exitEncoder(run.child, { code: 0 })
+    await stopping
+    expect(run.recorder.incompleteReason).toContain('closed its input')
+    expect(run.recorder.queueStats.pendingBlocks).toBe(0)
+  })
+
   it('keeps each frame on its own span when the encoder blocks and recovers', async () => {
     // An earlier attempt at bounding the encoder queue stopped advancing the
     // timeline when the queue grew, then backfilled the missed span with
@@ -1447,6 +1503,7 @@ describe('screencast recorder frame timing', () => {
         /^x+\n\[png @ 0\] Invalid PNG signature$/u,
       ),
       signal: null,
+      stderrError: true,
     })
     expect(harness.recorder.ffmpegResult.diagnostic.length).toBeLessThanOrEqual(
       4_000,
@@ -1456,6 +1513,34 @@ describe('screencast recorder frame timing', () => {
 
     expect(harness.recorder.ffmpegResult.code).toBe(0)
   })
+  it('retains evidence of an exit-zero encoder error beyond the diagnostic tail', async () => {
+    const run = await startRecorder()
+    run.child.stderr?.emit('data', Buffer.from('Corrupt packet\n'))
+    run.child.stderr?.emit('data', Buffer.alloc(5_000, 32))
+    await run.recorder.stop({ tailFrame: false })
+    expect(run.recorder.ffmpegResult).toEqual({
+      code: 0,
+      diagnostic: '',
+      signal: null,
+      stderrError: true,
+    })
+  })
+  it('filters a loader warning from both live encoder exit checks', async () => {
+    const run = await startRecorder()
+    run.child.stderr?.emit(
+      'data',
+      Buffer.from(
+        'ffmpeg: /opt/lib.so: no version information available (required by ffmpeg)\n',
+      ),
+    )
+    await run.recorder.stop({ tailFrame: false })
+    expect(run.recorder.ffmpegResult).toEqual({
+      code: 0,
+      diagnostic: '',
+      signal: null,
+    })
+  })
+
   it('decodes a character split across FFmpeg error chunks', async () => {
     const harness = await startRecorder()
     const stderr = harness.child.stderr as PassThrough
@@ -1607,7 +1692,7 @@ describe('screencast recorder startup', () => {
         }
       })
       const page = Object.assign(createPage(session), {
-        once: events.once.bind(events),
+        on: events.on.bind(events),
         off: events.off.bind(events),
       })
       const result = await recordScreencast(page, options, {
@@ -1649,6 +1734,13 @@ describe('screencast recorder startup', () => {
       }
       const error = await result
       expect(error).toBeInstanceOf(Error)
+      if (event === 'exit') {
+        // Unlike the close case, the exited child never released its pipes.
+        expect(error).toBeInstanceOf(FfmpegCloseUnconfirmedError)
+        expect((error as Error).cause).toMatchObject({
+          message: expect.stringContaining('early encoder diagnostic'),
+        })
+      }
       expect((error as Error).message).toContain(
         event === 'error'
           ? 'encoder process error'
@@ -1735,7 +1827,7 @@ describe('screencast recorder startup', () => {
     const attachment = Promise.withResolvers<CDPSession>()
     const events = new EventEmitter()
     const page = Object.assign(createPage(session), {
-      once: events.once.bind(events),
+      on: events.on.bind(events),
       off: events.off.bind(events),
     })
     vi.mocked(page.createCDPSession).mockReturnValue(attachment.promise)
@@ -3170,5 +3262,70 @@ describe('screencast recorder sealed spools', () => {
     await later.recorder.stop()
 
     expect(reads[0]).toBe(readsAtFailure)
+  })
+})
+
+describe('ScreencastRecorder capture loss timestamping and detach observation', () => {
+  it('freezes the live timeline at loss time instead of padding until stop()', async () => {
+    const run = await startRecorder({ fps: 10 }, 100)
+    run.advance(950)
+    expect(run.recorder.markCaptureLost('Browser disconnected')).toBe(true)
+
+    // Seconds pass after loss before stop() runs; the last frame must end at
+    // ~0.95s (10 grid frames at 10 fps), never stretched to 3.5s (35 frames).
+    run.advance(2_550)
+    await run.recorder.stop()
+
+    expect(spanCounts(run.frames(10))).toEqual({ start: 10 })
+    expect(run.recorder.incompleteReason).toBe('Browser disconnected')
+    expect(run.session.sent).not.toContain('Page.stopScreencast')
+  })
+
+  it('freezes a spooled timeline at loss time without padding until stop()', async () => {
+    const run = await startSpoolRecorder({ fps: 10 })
+    run.advance(800)
+    expect(run.recorder.markCaptureLost()).toBe(true)
+
+    run.advance(3_000)
+    await run.recorder.stop()
+
+    expect(spanCounts(gridFrames(run.bytes(), 10))).toEqual({ start: 8 })
+    expect(run.recorder.incompleteReason).toBeUndefined()
+  })
+
+  it('observes unexpected CDP session detachment via connection and ignores expected stop/abort', async () => {
+    const connection = new EventEmitter()
+    const run = await startRecorder({ fps: 10 }, 100)
+    Object.assign(run.session, {
+      connection: () => connection,
+    })
+    const onDetach = vi.fn()
+    const stopWatching = run.recorder.observeSessionDetach(onDetach)
+
+    // Detach for another session is ignored.
+    connection.emit('sessiondetached', {})
+    expect(onDetach).not.toHaveBeenCalled()
+
+    // Unexpected detach of this session notifies once.
+    connection.emit('sessiondetached', run.session)
+    connection.emit('sessiondetached', run.session)
+    expect(onDetach).toHaveBeenCalledOnce()
+
+    stopWatching()
+    await run.recorder.stop()
+
+    // Expected detach during stop() does not notify.
+    const expectedConnection = new EventEmitter()
+    const expectedRun = await startRecorder({ fps: 10 }, 100)
+    Object.assign(expectedRun.session, {
+      connection: () => expectedConnection,
+      detach: vi.fn(async () => {
+        expectedConnection.emit('sessiondetached', expectedRun.session)
+      }),
+    })
+    const expectedDetach = vi.fn()
+    expectedRun.recorder.observeSessionDetach(expectedDetach)
+    await expectedRun.recorder.stop()
+    expect(expectedDetach).not.toHaveBeenCalled()
   })
 })

@@ -2,6 +2,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nodeFileSystem } from '../../src/service/boundaries.js'
 import { CaptureSession } from '../../src/service/capture-session.js'
+import { ContextFollower } from '../../src/service/context-follower.js'
 import { FfmpegRuntime } from '../../src/service/ffmpeg-runtime.js'
 import { assignLauncherWorkerContext } from '../../src/service/launcher-context.js'
 import {
@@ -78,18 +79,20 @@ const createHarness = () => {
     }),
   }
   const writeLog = vi.fn()
+  const mkdir = vi.fn(async () => {})
   const worker = new WdioPuppeteerVideoWorkerRuntime(
     { failurePolicy: 'error', logLevel: 'trace' },
     undefined,
     undefined,
     {
       createRecordingCoordinator: () => coordinator,
-      fileSystem: { ...nodeFileSystem, mkdir: vi.fn(async () => {}) },
+      fileSystem: { ...nodeFileSystem, mkdir },
       writeLog,
     },
   )
   return {
     worker,
+    mkdir,
     coordinator,
     events,
     terminate,
@@ -135,6 +138,92 @@ afterEach(() => {
 })
 
 describe('worker runtime hook sequencing', () => {
+  it.each(['missing', 'unsupported', 'multiremote', 'disabled'])(
+    'leaves no refresh hook after a reload with a %s browser or worker',
+    async (mode) => {
+      const { worker, mkdir } = createHarness()
+      vi.spyOn(PuppeteerCaptureEngine.prototype, 'warmUp').mockResolvedValue()
+      const existing = vi.fn()
+      const hooks = [existing]
+      const browser = {
+        sessionId: 'first',
+        capabilities: { browserName: 'chrome' },
+        isBidi: true,
+        isMultiRemote: false,
+        options: { beforeCommand: hooks },
+      }
+      if (mode === 'disabled') {
+        mkdir.mockRejectedValueOnce(new Error('unavailable output directory'))
+      }
+      await worker.before(browser.capabilities, [], browser as never)
+      expect(hooks).toHaveLength(mode === 'disabled' ? 1 : 2)
+      if (mode === 'missing') {
+        vi.spyOn(CaptureSession.prototype, 'browser', 'get').mockReturnValue(
+          undefined,
+        )
+      } else if (mode === 'unsupported') {
+        browser.capabilities.browserName = 'firefox'
+      } else if (mode === 'multiremote') {
+        browser.isMultiRemote = true
+      }
+      await worker.onReload('first', 'second')
+      expect(hooks).toEqual([existing])
+      await worker.afterSession()
+    },
+  )
+
+  it('follows only root refresh and releases the receiver hook across reload and teardown', async () => {
+    const { worker } = createHarness()
+    vi.spyOn(PuppeteerCaptureEngine.prototype, 'warmUp').mockResolvedValue()
+    const follow = vi
+      .spyOn(ContextFollower.prototype, 'followCurrentWindow')
+      .mockResolvedValue()
+    const existing = vi.fn()
+    const hooks: Array<(this: unknown, name: string) => unknown> = [existing]
+    const browser = {
+      sessionId: 'first',
+      isBidi: true,
+      capabilities: { browserName: 'chrome' },
+      options: { beforeCommand: hooks },
+    }
+    await worker.before(browser.capabilities, [], browser as never)
+    const command = async (receiver: unknown, name: string) => {
+      await Promise.all(hooks.map((hook) => hook.call(receiver, name)))
+    }
+    await command({ contextId: 'held' }, 'refresh')
+    await command(browser, 'takeScreenshot')
+    expect(follow).not.toHaveBeenCalled()
+    await command(browser, 'refresh')
+    expect(follow).toHaveBeenCalledOnce()
+    await worker.beforeCommand('deleteSession')
+    await command(browser, 'refresh')
+    expect(follow).toHaveBeenCalledOnce()
+    await worker.onReload('first', 'second')
+    await command(browser, 'refresh')
+    expect(follow).toHaveBeenCalledTimes(2)
+    expect(hooks).toHaveLength(2)
+    await worker.afterSession()
+    expect(hooks).toEqual([existing])
+  })
+
+  it('rechecks the negotiated browser even after an eligible W3C request', async () => {
+    const { worker, ensureReady } = createHarness()
+    const warm = vi
+      .spyOn(PuppeteerCaptureEngine.prototype, 'warmUp')
+      .mockResolvedValue()
+    await worker.before(
+      { alwaysMatch: { browserName: 'chrome' } } as WebdriverIO.Capabilities,
+      [],
+      {
+        sessionId: 'unsupported',
+        capabilities: { browserName: 'firefox' },
+      } as never,
+    )
+    expect(warm).not.toHaveBeenCalled()
+    expect(ensureReady).not.toHaveBeenCalled()
+    await worker.afterSession()
+  })
+
   it('drains media before manifest flush and clears browser state after repeated hooks', async () => {
     const harness = createHarness()
     await initializeWorker(harness.worker)
@@ -303,16 +392,105 @@ describe('worker runtime hook sequencing', () => {
     await harness.worker.afterSession()
   })
 
-  it('does not rebind the session when reload teardown fails', async () => {
+  it('rebinds the reloaded session, preserves worker state, and rethrows when reload teardown fails', async () => {
     const harness = createHarness()
+    await initializeWorker(harness.worker)
+    await harness.worker.beforeCommand('deleteSession')
     const failure = new Error('reload teardown failed')
     harness.flushMedia.mockRejectedValueOnce(failure)
     const sessionId = vi.spyOn(RecordingController.prototype, 'setSessionId')
+    const resetConnection = vi.spyOn(
+      PuppeteerCaptureEngine.prototype,
+      'resetConnection',
+    )
+    const manifestSession = vi.spyOn(
+      ManifestWorkerRecorder.prototype,
+      'configureSession',
+    )
 
     await expect(harness.worker.onReload('old', 'new')).rejects.toBe(failure)
-    expect(sessionId).not.toHaveBeenCalled()
+    expect(sessionId).toHaveBeenCalledExactlyOnceWith('new')
+    expect(resetConnection).toHaveBeenCalledOnce()
+    expect(manifestSession).toHaveBeenCalledWith({
+      sessionId: 'new',
+      browserName: 'chrome',
+      browserVersion: '152',
+      protocol: 'unsupported',
+    })
+    expect(harness.resume).toHaveBeenCalled()
     expect(harness.release).toHaveBeenCalledOnce()
+    expect(harness.coordinator.resetWorkerState).not.toHaveBeenCalled()
+    // Commands in the reloaded session are routed again instead of staying
+    // stuck behind the prior session's `deleteSession`.
+    const beforeWindow = vi
+      .spyOn(RecordingController.prototype, 'beforeWindowCommand')
+      .mockResolvedValue(undefined)
+    await harness.worker.beforeCommand('closeWindow')
+    expect(beforeWindow).toHaveBeenCalledWith('closeWindow')
     await expect(harness.worker.afterSession()).resolves.toBeUndefined()
+  })
+
+  it('clears per-session connection failure on reload while retaining persistent worker restrictions', async () => {
+    const connectError = new Error('transient CDP connection failure')
+    const writeLog = vi.fn()
+    const worker = new WdioPuppeteerVideoWorkerRuntime(
+      { logLevel: 'trace' },
+      undefined,
+      undefined,
+      {
+        connectPuppeteer: async () => {
+          throw connectError
+        },
+        fileSystem: { ...nodeFileSystem, mkdir: vi.fn(async () => {}) },
+        writeLog,
+      },
+    )
+    const browser = {
+      capabilities: { browserName: 'chrome', browserVersion: '152' },
+      isMultiRemote: false,
+      options: { logLevel: 'warn' },
+      sessionId: 'session-1',
+    } as never
+    await worker.before({}, ['test.spec.ts'], browser)
+    const internal = worker as unknown as {
+      _captureEngine: PuppeteerCaptureEngine
+      _recordingDisabledReason: string | undefined
+    }
+    // Trigger per-session connection failure via preparePage -> connectPuppeteer.
+    await internal._captureEngine.preparePage()
+    expect(internal._recordingDisabledReason).toContain(
+      'transient CDP connection failure',
+    )
+
+    await worker.onReload('session-1', 'session-2')
+    expect(internal._recordingDisabledReason).toBeUndefined()
+
+    // Persistent worker restriction (unavailable output directory) survives reload.
+    const persistentWorker = new WdioPuppeteerVideoWorkerRuntime(
+      { logLevel: 'trace' },
+      undefined,
+      undefined,
+      {
+        fileSystem: {
+          ...nodeFileSystem,
+          mkdir: vi.fn(async () => {
+            throw new Error('EACCES')
+          }),
+        },
+        writeLog,
+      },
+    )
+    await persistentWorker.before({}, ['test.spec.ts'], browser)
+    const persistentInternal = persistentWorker as unknown as {
+      _recordingDisabledReason: string | undefined
+    }
+    expect(persistentInternal._recordingDisabledReason).toBe(
+      'output directory is unavailable',
+    )
+    await persistentWorker.onReload('session-1', 'session-2')
+    expect(persistentInternal._recordingDisabledReason).toBe(
+      'output directory is unavailable',
+    )
   })
 
   it('releases held capacity even when final process cleanup fails', async () => {

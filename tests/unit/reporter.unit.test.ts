@@ -187,6 +187,35 @@ afterEach(async () => {
 })
 
 describe('WdioPuppeteerVideoReporter', () => {
+  it.each(['', '  ', null, 42])('rejects invalid outputDir %j', (outputDir) => {
+    expect(
+      () => new WdioPuppeteerVideoReporter({ outputDir: outputDir as string }),
+    ).toThrow(/outputDir.*non-empty string/u)
+  })
+
+  it('creates and writes fragments in the same trimmed directory as the service', async () => {
+    const root = await createTempDir()
+    const outputDir = path.join(root, 'custom videos')
+    const reporter = new WdioPuppeteerVideoReporter({
+      outputDir: `${outputDir}  `,
+    })
+    expect(await fs.readdir(root)).toEqual(['custom videos'])
+
+    // Without launcher context the reporter must use its own normalized path.
+    const runner = {
+      cid: '0-0',
+      config: {},
+      specs: [],
+      capabilities: { browserName: 'chrome' },
+      start: new Date(),
+    } as unknown as RunnerStats
+    reporter.onRunnerStart(runner)
+    reporter.onRunnerEnd(runner)
+    await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
+    expect(await fs.readdir(outputDir)).toContain('.wdio-video-report')
+    expect(await fs.readdir(root)).toEqual(['custom videos'])
+  })
+
   it('uses stderr as the default diagnostic stream', async () => {
     const outputDir = await createTempDir()
     const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
@@ -250,6 +279,56 @@ describe('WdioPuppeteerVideoReporter', () => {
     expect(write).toHaveBeenCalledWith(
       expect.stringContaining('Failed to flush reporter fragment'),
     )
+  })
+
+  it('shows teardown failures once without changing tests and strips terminal formatting', async () => {
+    const outputDir = await createTempDir()
+    const context = await createManifestRunContext(outputDir)
+    const config = {}
+    assignManifestRunContext(config, context)
+    const reporter = new WdioPuppeteerVideoReporter({ outputDir })
+    const runner = {
+      cid: '0-0',
+      config,
+      specs: ['spec.ts'],
+      capabilities: { browserName: 'chrome' },
+      start: new Date(),
+    } as unknown as RunnerStats
+    reporter.onRunnerStart(runner)
+    reporter.onTestFail({
+      uid: 'a',
+      title: 'assertion',
+      state: 'failed',
+      duration: 1,
+      error: new Error('Expected: \x1b[32m"nope"\x1b[39m'),
+    } as TestStats)
+    for (const title of ['after each', 'after all']) {
+      const hook = {
+        uid: title,
+        title,
+        parent: 'checkout',
+        state: 'failed',
+        error: new Error(`\x1b[31m${title} <failure>\x1b[0m`),
+      } as Parameters<typeof reporter.onHookEnd>[0]
+      reporter.onHookEnd(Object.assign({}, hook, { retried: true }))
+      reporter.onHookEnd(hook)
+    }
+    reporter.onRunnerEnd(runner)
+    await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
+    const { fragments } = await readReporterFragments(outputDir, context.runId)
+    expect(fragments[0]?.outcomes).toHaveLength(1)
+    expect(fragments[0]?.hookFailures).toHaveLength(2)
+    expect(JSON.stringify(fragments)).not.toContain('\\u001b')
+    await generateVideoReportForRun({ outputDir, runId: context.runId })
+    const html = await fs.readFile(
+      path.join(outputDir, 'video-report.html'),
+      'utf8',
+    )
+    expect(html).toContain('expected: &quot;nope&quot;')
+    expect(html).toContain('checkout')
+    for (const title of ['after each', 'after all']) {
+      expect(html.split(`${title} &lt;failure&gt;`)).toHaveLength(2)
+    }
   })
 
   it('captures retries, final outcomes, and skipped tests before one final flush', async () => {
@@ -338,6 +417,9 @@ describe('WdioPuppeteerVideoReporter', () => {
       '',
       ' report.html',
       'report?.html',
+      'nested/report.html',
+      'nested\\report.html',
+      '..\\report.html',
       'bad\u0000.html',
     ]) {
       expect(() => normalizeReportFileName(invalidName)).toThrow(TypeError)
@@ -462,6 +544,73 @@ describe('WdioPuppeteerVideoReporter', () => {
     },
   )
 
+  it.each(['test', 'spec'] as const)(
+    'associates a %s execution once in either completion order',
+    async (scope) => {
+      const outputDir = await createTempDir()
+      const context = await createManifestRunContext(outputDir)
+      const config = {}
+      assignManifestRunContext(config, context)
+      const cid = '0-0'
+      const specs = ['example.ts']
+      const runner = {
+        cid,
+        config,
+        specs,
+        capabilities: { browserName: 'chrome' },
+        start: new Date(),
+      } as unknown as RunnerStats
+      const reporter = new WdioPuppeteerVideoReporter({ outputDir })
+      reporter.onRunnerStart(runner)
+      const recorder = new ManifestWorkerRecorder({
+        context,
+        cid,
+        framework: 'mocha',
+      })
+      const skip = (uid: string) =>
+        reporter.onTestPending({
+          uid,
+          title: 'click',
+          state: 'pending',
+          duration: 0,
+        } as TestStats)
+      skip('before')
+      const first = await recorder.beginEntity({ scope, specPaths: specs })
+      const failure = {
+        uid: 'real',
+        title: 'click',
+        state: 'failed',
+        duration: 1,
+      } as TestStats
+      reporter.onTestRetry(failure)
+      await recorder.completeCurrent({ decision: 'recorded', result: 'failed' })
+      reporter.onTestEnd(failure)
+      skip('between')
+      const next = await recorder.beginEntity({
+        scope,
+        specPaths: specs,
+        attempt: 2,
+      })
+      await recorder.completeCurrent({ decision: 'recorded', result: 'passed' })
+      reporter.onTestEnd(undefined)
+      reporter.onTestEnd({
+        ...failure,
+        state: 'passed',
+        retries: 1,
+      } as TestStats)
+      skip('after')
+      reporter.onRunnerEnd(runner)
+      await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
+      const { fragments } = await readReporterFragments(
+        outputDir,
+        context.runId,
+      )
+      expect(
+        fragments[0]?.outcomes.map((item) => item.manifestEntryId),
+      ).toEqual([null, first, null, next, null])
+    },
+  )
+
   it.each(['onSuiteEnd', 'onSuiteRetry'] as const)(
     'keeps a closed recording through every step until %s',
     async (event) => {
@@ -521,7 +670,7 @@ describe('WdioPuppeteerVideoReporter', () => {
         context.runId,
       )
       expect(
-        fragments[0]?.outcomes.map((outcome) => outcome.specEntryId),
+        fragments[0]?.outcomes.map((outcome) => outcome.manifestEntryId),
       ).toEqual([id, id, id, null])
     },
   )
@@ -1306,6 +1455,17 @@ describe('mixed-browser suites', () => {
     await vi.waitFor(() => expect(reporter.isSynchronised).toBe(true))
   }
 
+  it('keeps the browser identity and eligibility from W3C alwaysMatch', async () => {
+    const outputDir = await createTempDir()
+    await runWorker(outputDir, '0-1', {
+      alwaysMatch: { browserName: 'chrome', browserVersion: '159' },
+      firstMatch: [{}],
+    })
+    const { fragments } = await readReporterFragments(outputDir, 'mixed-run')
+    expect(fragments[0]?.browser).toEqual({ name: 'chrome', version: '159' })
+    expect(fragments[0]?.notRecordedReason).toBeUndefined()
+  })
+
   it.each([
     {
       name: 'Firefox',
@@ -1475,6 +1635,30 @@ describe("removing a run's reporter fragments", () => {
     }
   })
 
+  it('reads, publishes and removes through a configured link but refuses a replaced pinned root', async () => {
+    const target = await createTempDir()
+    const outputDir = path.join(await createTempDir(), 'videos')
+    await fs.symlink(target, outputDir, linkType)
+    const runId = 'linked-run'
+    const fragment = createFragment(runId, '0-0', [], [])
+    await writeReporterFragment(outputDir, fragment)
+    await expect(
+      readReporterFragments(outputDir, runId),
+    ).resolves.toMatchObject({ fragments: [fragment] })
+    await expect(
+      generateVideoReportForRun({ outputDir, runId, rootKind: 'plain' }),
+    ).rejects.toThrow('not a plain directory')
+    await expect(
+      removeReporterFragments(outputDir, runId, 'plain'),
+    ).rejects.toThrow('not a plain directory')
+    expect(await fs.readdir(target)).toEqual(['.wdio-video-report'])
+    await expect(
+      generateVideoReportForRun({ outputDir, runId }),
+    ).resolves.toBeDefined()
+    await removeReporterFragments(outputDir, runId)
+    expect(await fs.readdir(target)).toEqual(['video-report.html'])
+  })
+
   it('refuses a linked work directory and leaves its target alone', async () => {
     const root = await createTempDir()
     const outputDir = path.join(root, 'videos')
@@ -1491,7 +1675,58 @@ describe("removing a run's reporter fragments", () => {
     await expect(removeReporterFragments(outputDir, 'run-123')).rejects.toThrow(
       'not a plain directory',
     )
+    await expect(readReporterFragments(outputDir, 'run-123')).rejects.toThrow(
+      'not a plain directory',
+    )
+    await expect(
+      writeReporterFragment(
+        outputDir,
+        createFragment('run-123', '0-0', [], []),
+      ),
+    ).rejects.toThrow('not a plain directory')
+    expect(await fs.readdir(victim)).toEqual(['important.txt'])
     expect(await exists(path.join(victim, 'important.txt'))).toBe(true)
+  })
+
+  it('rejects a fragment replaced between inspection and open', async () => {
+    const outputDir = await createTempDir()
+    const directory = getReporterFragmentDirectory(outputDir, 'run-123')
+    await fs.mkdir(directory, { recursive: true })
+    const file = path.join(directory, 'worker.json')
+    await fs.writeFile(file, '{}')
+    const open = fs.open.bind(fs)
+    const swap = vi
+      .spyOn(fs, 'open')
+      .mockImplementationOnce(async (...args) => {
+        await fs.rename(file, `${file}.old`)
+        await fs.writeFile(file, '{}')
+        return open(...args)
+      })
+    try {
+      await expect(
+        readReporterFragments(outputDir, 'run-123'),
+      ).rejects.toMatchObject({ code: 'EAGAIN' })
+    } finally {
+      swap.mockRestore()
+    }
+  })
+
+  it('does not read a fragment through a link', async () => {
+    const outputDir = await createTempDir()
+    const directory = getReporterFragmentDirectory(outputDir, 'run-123')
+    const outside = path.join(outputDir, 'outside')
+    await fs.mkdir(directory, { recursive: true })
+    await fs.mkdir(outside)
+    await fs.symlink(outside, path.join(directory, 'link.json'), linkType)
+    const open = vi.spyOn(fs, 'open')
+    try {
+      await expect(readReporterFragments(outputDir, 'run-123')).rejects.toThrow(
+        'plain file',
+      )
+      expect(open).not.toHaveBeenCalled()
+    } finally {
+      open.mockRestore()
+    }
   })
 
   it('refuses a linked run directory and leaves its target alone', async () => {

@@ -8,6 +8,21 @@ CPUs and 7 GiB, with Chrome for Testing 154.0.8037.57 headless, FFmpeg 7.0.2,
 Node 24.18.0, WebdriverIO 10.1.0 and Puppeteer Core 25.16.0, recording at
 1920 × 1080.
 
+Each section names the commit it measured. None is a release tag, and nothing
+here was measured again on a later 2.0 candidate:
+
+| Section | Measured commit |
+| --- | --- |
+| Single-tab overhead | `73102db`, against 1.0.0 (`d4bae0f`) |
+| Single-tab smoke pairs after the lookahead change | `3cfca95` and `1f166d4` |
+| Tab-switch cost | `1f166d4` |
+| Where a crossing's time goes | `a8f2824` |
+| The lookahead change | `a8f2824` before, `7ea2c53` after |
+| DevTools comparison | `a8f2824` |
+
+All of them are from the 2.0 development branches, before the squash merge
+`cdaed50`. `3cfca95` applies the change of `7ea2c53` to the later branch.
+
 ## Decisions
 
 - **Single-tab recording costs the same as 1.0.0.** No action.
@@ -21,7 +36,8 @@ Node 24.18.0, WebdriverIO 10.1.0 and Puppeteer Core 25.16.0, recording at
 - **Overlapping the old segment's encoder with the new capture is deferred.**
   Revisit it only if real suites need materially less switching overhead.
 - **A proposed 600 ms p50 switching budget was never accepted.** It is not a
-  release gate, and no result here passes it.
+  release gate: the benchmark reports the p50 without judging it, and no result
+  here meets it.
 - **WebdriverIO DevTools 11.0.0 does not replace this service** for per-tab video
   (see below). It is a complementary tracing tool.
 
@@ -67,15 +83,15 @@ animated segment was under 10% red because Chrome delivered its frames 300–400
 ms apart on the oversubscribed host. It showed the right tab and passed the
 first-action check. The threshold was left unchanged.
 
-**Where a crossing's time goes** (profile of the same workload, per-crossing
-shares, 2 CPUs / 2 workers, before the lookahead change): FFmpeg finishing the
+**Where a crossing's time goes** (profile of the same workload at `a8f2824`,
+before the lookahead change; per-crossing shares, 2 CPUs / 2 workers): FFmpeg finishing the
 old segment after its input closes, p50 307 ms and a median 38% of the crossing;
 frame priming 23%; starting the new screencast 15%. Stopping the screencast,
 sealing the last frame, the recorder's own queue (empty at every stop) and
 detaching took about 1 ms each.
 
-**The lookahead change** (3 interleaved profile pairs, 120 crossings per side
-per shape):
+**The lookahead change** (`a8f2824` before, `7ea2c53` after; 3 interleaved
+profile pairs, 120 crossings per side per shape):
 
 | | 2 CPUs / 2 workers | 2 CPUs / 4 workers |
 | --- | --- | --- |
@@ -92,7 +108,7 @@ not a guarantee for every input or version.
 
 `@wdio/devtools-service` 11.0.0 at its documented trace-mode options
 (`mode: 'trace'`, `traceGranularity: 'test'`, `video` policies), in a separate
-image beside the same stack, 2 CPUs / 2 workers, 3 interleaved sets: 33 of 34
+image beside this service at `a8f2824`, 2 CPUs / 2 workers, 3 interleaved sets: 33 of 34
 planned observations eligible.
 
 | | This service | DevTools 11.0.0 |

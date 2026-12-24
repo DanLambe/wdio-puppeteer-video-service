@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
+import { readFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { isVideoManifest, type ManifestEntryV1 } from '../../src/manifest.js'
 import { readFfmpegVersion } from '../../src/service/ffmpeg.js'
@@ -10,6 +10,7 @@ import {
   assertSpoolDirectoryRemoved,
   captureEncodingSuffix,
 } from '../utils/capture-encoding.js'
+import { EXPERIMENTAL_UNSUPPORTED_TITLES } from '../utils/experimental-commands.js'
 import {
   decodeColorTimeline,
   type SolidColor,
@@ -31,12 +32,16 @@ import { type E2eEnvironment, startE2eEnvironment } from './e2e-environment.js'
 
 // `merge-kept` merges but keeps the original segments beside the merged file.
 type VideoMode = 'multipart' | 'merge' | 'merge-kept'
-type Protocol = 'bidi' | 'classic'
+// `experimental` is BiDi with 'wdio:experimentalBiDiCommands', tests in sequence.
+type Protocol = 'bidi' | 'classic' | 'experimental'
 
+const frameAfterSwitchTitle =
+  'should record a tab whose cross-origin iframe is entered after a switch'
 const expectedTestTitles = [
   'should record a simple navigation',
   'should handle iframe switching',
   'should handle a cross-origin iframe',
+  frameAfterSwitchTitle,
   'should handle multiple tabs and closing tabs',
   'should tolerate a browser target closing itself',
   'should handle alert, confirm, and prompt dialogs',
@@ -51,6 +56,16 @@ const expectedTestTitles = [
 const tabFollowingSegments: ReadonlyArray<
   readonly [string, readonly SegmentExpectation[]]
 > = [
+  [
+    'should follow root and held tab refreshes',
+    [
+      { dominant: 'red', tab: [1, 'start'] },
+      { dominant: 'blue', tab: [2, 'command'] },
+      { dominant: 'red', tab: [1, 'command'] },
+      { dominant: 'blue', tab: [2, 'command'] },
+      { dominant: 'red', tab: [1, 'tab-closed'] },
+    ],
+  ],
   [
     'should follow a held new window',
     [
@@ -83,7 +98,13 @@ const tabFollowingSegments: ReadonlyArray<
       { dominant: 'red', tab: [1, 'start'] },
       { dominant: 'blue', tab: [2, 'command'] },
       { dominant: 'red', tab: [1, 'switch-to-window'] },
-      { dominant: 'red', tab: [1, 'switch-failed'] },
+    ],
+  ],
+  [
+    'should record the test after a rejected switch',
+    [
+      { dominant: 'green', tab: [1, 'start'] },
+      { dominant: 'blue', tab: [2, 'command'] },
     ],
   ],
 ]
@@ -111,15 +132,21 @@ if (modeOrder.length === 0) {
 }
 
 // WebDriver BiDi by default; `classic` runs the window- and frame-switching
-// suite under 'wdio:enforceWebDriverClassic'.
+// suite under 'wdio:enforceWebDriverClassic', and `experimental` the BiDi one
+// with WebdriverIO's BiDi versions of the element and page commands.
 const requestedProtocol = process.argv[3] || 'bidi'
-if (requestedProtocol !== 'bidi' && requestedProtocol !== 'classic') {
+if (
+  requestedProtocol !== 'bidi' &&
+  requestedProtocol !== 'classic' &&
+  requestedProtocol !== 'experimental'
+) {
   console.error(
-    `[e2e:modes] Invalid protocol "${requestedProtocol}". Use bidi or classic.`,
+    `[e2e:modes] Invalid protocol "${requestedProtocol}". Use bidi, classic, or experimental.`,
   )
   process.exit(1)
 }
 const protocol: Protocol = requestedProtocol
+const classic = protocol === 'classic'
 const requestedBrowser = process.argv[4] || 'chrome'
 if (requestedBrowser !== 'chrome' && requestedBrowser !== 'edge') {
   console.error(
@@ -128,10 +155,17 @@ if (requestedBrowser !== 'chrome' && requestedBrowser !== 'edge') {
   process.exit(1)
 }
 const browserName = requestedBrowser
-const runTitles =
-  protocol === 'bidi'
-    ? [...expectedTestTitles, ...tabFollowingSegments.map(([title]) => title)]
-    : expectedTestTitles
+const runTitles = (
+  classic
+    ? expectedTestTitles
+    : [...expectedTestTitles, ...tabFollowingSegments.map(([title]) => title)]
+).filter(
+  (title) =>
+    protocol !== 'experimental' ||
+    !EXPERIMENTAL_UNSUPPORTED_TITLES.includes(title),
+)
+// Every page lookup by target id fails, so each tab is found by its marker.
+const targetMiss = process.env.WDIO_FORCE_TARGET_MISS === '1'
 
 interface SegmentExpectation {
   /** The tab's color, shown for most of the segment. */
@@ -226,7 +260,7 @@ const assertTabProvenance = (
   mode: VideoMode,
 ): void => {
   assert.deepEqual(entries.flatMap(findTabProvenanceProblems), [])
-  if (protocol !== 'bidi' || mode === 'multipart') {
+  if (classic || mode === 'multipart') {
     return
   }
   // A merged video lists the tabs of its parts in order.
@@ -244,7 +278,7 @@ const assertReportTabLabels = async (
   resultsDir: string,
   mode: VideoMode,
 ): Promise<void> => {
-  if (protocol !== 'bidi') {
+  if (classic) {
     return
   }
   const report = await readFile(
@@ -274,11 +308,14 @@ const runWdio = async (
     mode,
     ...(protocol === 'bidi' ? [] : [protocol]),
     ...(browserName === 'chrome' ? [] : [browserName]),
+    ...(targetMiss ? ['target-miss'] : []),
   ].join('-')
   // WDIO_CAPTURE_ENCODING, when set, reaches the configuration unchanged.
   const encodedLabel = `${label}${captureEncodingSuffix()}`
   const resultsDir = path.resolve('tests/results', encodedLabel)
   const mergeEnabled = mode === 'multipart' ? '0' : '1'
+  const targetMissLog = `${resultsDir}.log`
+  await rm(targetMissLog, { force: true })
 
   console.log(`[e2e:modes] Starting ${label} run. Artifacts => ${resultsDir}`)
 
@@ -292,6 +329,7 @@ const runWdio = async (
       WDIO_BROWSER: browserName,
       WDIO_VIDEO_MODE: label,
       WDIO_RESULTS_DIR: resultsDir,
+      ...(targetMiss ? { WDIO_TARGET_MISS_LOG: targetMissLog } : {}),
     }),
   })
 
@@ -299,6 +337,10 @@ const runWdio = async (
     return `[e2e:modes] ${label} run failed with code ${code}`
   })
   await assertSpoolDirectoryRemoved(resultsDir)
+  if (targetMiss) {
+    const misses = await readFile(targetMissLog, 'utf8')
+    assert.ok(misses.length > 0, 'Expected altered target ids')
+  }
   const manifest: unknown = JSON.parse(
     await readFile(path.join(resultsDir, 'manifest.json'), 'utf8'),
   )
@@ -308,7 +350,7 @@ const runWdio = async (
     mode,
   )
   const ffmpegPath = environment.ffmpegDetection.resolvedPath
-  if (mode !== 'merge' && protocol === 'bidi' && ffmpegPath) {
+  if (mode !== 'merge' && !classic && ffmpegPath) {
     const entries = manifest.runs.flatMap((run) => run.entries)
     // Kept parts decode like multipart ones.
     await assertTabFollowing(entries, resultsDir, ffmpegPath)
@@ -326,10 +368,23 @@ const runWdio = async (
       frameEntry && frameEntry.capture.segments.length >= 2,
       'Expected iframe-to-window recording segments without page-lookup skips',
     )
+    // An iframe has a browsing context of its own; entering it moves nothing.
+    const enteredFrame = manifest.runs
+      .flatMap((run) => run.entries)
+      .find((entry) => entry.test?.name === frameAfterSwitchTitle)
+    assert.equal(enteredFrame?.capture.decision, 'recorded')
+    assert.deepEqual(
+      enteredFrame ? toTabSteps(readEntryTabs(enteredFrame)) : [],
+      [
+        [1, 'start'],
+        [2, classic ? 'switch-to-window' : 'command'],
+        [1, 'switch-to-window'],
+      ],
+    )
     for (const title of [
       'should handle multiple tabs and closing tabs',
       'should tolerate a browser target closing itself',
-    ]) {
+    ].filter((candidate) => runTitles.includes(candidate))) {
       const windowEntry: ManifestEntryV1 | undefined = manifest.runs
         .flatMap((run) => run.entries)
         .find((entry) => entry.test?.name === title)

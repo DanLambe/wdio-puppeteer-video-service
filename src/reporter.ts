@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { stripVTControlCharacters } from 'node:util'
 import WDIOReporter, {
+  type HookStats,
   type RunnerStats,
   type SuiteStats,
   type Test,
@@ -20,6 +22,7 @@ import {
   type ReporterTestStatus,
   type WdioPuppeteerVideoReporterOptions,
 } from './reporter/types.js'
+import { DEFAULT_OUTPUT_DIR } from './service/constants.js'
 import {
   normalizeManifestPath,
   readManifestRunContext,
@@ -28,8 +31,9 @@ import {
 import {
   describeUnsupportedWorker,
   MULTIREMOTE_UNSUPPORTED_REASON,
+  readCapabilities,
 } from './service/protocol.js'
-import { trackSpecEntry } from './service/spec-association.js'
+import { trackManifestEntry } from './service/spec-association.js'
 
 // WDIO 10.1 keeps these fields on the event. 10.2 also exposes them on stats.
 type ReporterTestStats = TestStats & Pick<Test, 'file' | 'parentUid'>
@@ -43,6 +47,7 @@ interface PendingReporterFragment {
   reportFileName: string
   startedAt: string
   outcomes: ReporterTestOutcome[]
+  hookFailures?: string[]
   notRecordedReason?: string
 }
 
@@ -63,18 +68,26 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
   private _fragment: PendingReporterFragment | undefined
   private _outputDir: string
   private _runnerRetry = 0
-  private _specEntry: ReturnType<typeof trackSpecEntry> | undefined
+  private _manifestEntry: ReturnType<typeof trackManifestEntry> | undefined
   private readonly _capturedOutcomes = new Set<string>()
   private _flushComplete = true
 
   constructor(options: WdioPuppeteerVideoReporterOptions = {}) {
+    const { outputDir: rawDir, ...reporterOptions } = options
+    const outputDir = typeof rawDir === 'string' ? rawDir.trim() : undefined
+    if (rawDir !== undefined && !outputDir) {
+      throw new TypeError(
+        '[WdioPuppeteerVideoReporter] outputDir must be a non-empty string.',
+      )
+    }
     super({
-      ...options,
+      ...reporterOptions,
+      ...(outputDir ? { outputDir } : {}),
       stdout: true,
       writeStream: options.writeStream ?? stderrWriteStream,
     })
     this._reportFileName = normalizeReportFileName(options.reportFileName)
-    this._outputDir = path.resolve(options.outputDir ?? 'videos')
+    this._outputDir = path.resolve(outputDir ?? DEFAULT_OUTPUT_DIR)
   }
 
   override get isSynchronised(): boolean {
@@ -89,9 +102,9 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     )
     this._outputDir = context?.outputDir ?? this._outputDir
     this._runnerRetry = workerContext?.specFileRetryAttempt ?? 0
-    this._specEntry?.dispose()
-    this._specEntry = context
-      ? trackSpecEntry(context.runId, runnerStats.cid)
+    this._manifestEntry?.dispose()
+    this._manifestEntry = context
+      ? trackManifestEntry(context.runId, runnerStats.cid)
       : undefined
     this._capturedOutcomes.clear()
     // The service skips these workers before they start, as `shouldRun` does.
@@ -131,8 +144,36 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     this._captureOutcome(testStats, false)
   }
 
-  override onTestEnd(testStats: TestStats): void {
-    this._captureOutcome(testStats, false)
+  override onTestEnd(testStats: TestStats | undefined): void {
+    if (testStats) {
+      this._captureOutcome(testStats, false)
+    }
+  }
+
+  override onHookEnd(hook: HookStats): void {
+    const fragment = this._fragment
+    if (
+      !fragment ||
+      hook.state !== 'failed' ||
+      ('retried' in hook && hook.retried) ||
+      ('failedTestUid' in hook && hook.failedTestUid)
+    ) {
+      return
+    }
+    // WDIO 10.1 supplies Mocha's title without a structured hook kind.
+    const kind = 'hookKind' in hook ? hook.hookKind : undefined
+    const teardown = kind
+      ? kind === 'afterEach' || kind === 'afterAll'
+      : /^"?after(?: each| all|Each|All)?(?:[" ]|$)/u.test(hook.title)
+    if (!teardown) {
+      return
+    }
+    const details = collectErrors(hook)
+      .map(({ message }) => message)
+      .join('\n')
+    const label = [hook.parent, hook.title, details].filter(Boolean).join(' — ')
+    fragment.hookFailures ??= []
+    fragment.hookFailures.push(stripVTControlCharacters(label))
   }
 
   override onSuiteEnd(suite: SuiteStats): void {
@@ -145,7 +186,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
 
   private _finishScenario(suite: SuiteStats): void {
     if (suite.type === 'scenario') {
-      this._specEntry?.finishEntity()
+      this._manifestEntry?.finishEntity()
     }
   }
 
@@ -155,14 +196,15 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
       return
     }
     this._fragment = undefined
-    this._specEntry?.dispose()
-    this._specEntry = undefined
+    const rootKind = this._manifestEntry ? 'plain' : 'configured-output'
+    this._manifestEntry?.dispose()
+    this._manifestEntry = undefined
     const completedFragment: ReporterFragmentV1 = {
       ...fragment,
       completedAt: new Date().toISOString(),
     }
     this._flushComplete = false
-    void writeReporterFragment(this._outputDir, completedFragment)
+    void writeReporterFragment(this._outputDir, completedFragment, rootKind)
       .catch((error) => {
         this.write(
           `[WdioPuppeteerVideoReporter] Failed to flush reporter fragment: ${describeError(error)}\n`,
@@ -200,10 +242,10 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     const parent = testStats.parent?.trim()
     const containerName = scenarioSuite?.title.trim()
     const testName = testStats.title?.trim() || fullName || 'unknown test'
-    const specEntryId = this._specEntry?.current
+    const manifestEntryId = this._manifestEntry?.current
     fragment.outcomes.push({
       uid: testStats.uid,
-      ...(specEntryId !== undefined ? { specEntryId } : {}),
+      ...(manifestEntryId !== undefined ? { manifestEntryId } : {}),
       runId: fragment.runId,
       cid: fragment.cid,
       spec: this._resolveSpec(testStats, scenarioSuite, fragment.specs),
@@ -229,7 +271,7 @@ export class WdioPuppeteerVideoReporter extends WDIOReporter {
     // All the steps of a Cucumber scenario share its recording, including
     // any remaining steps after a reload.
     if (!scenarioSuite) {
-      this._specEntry?.finishEntity()
+      this._manifestEntry?.finishEntity()
     }
   }
 
@@ -289,18 +331,20 @@ const normalizeTestStatus = (value: string): ReporterTestStatus => {
   return 'unknown'
 }
 
-const collectErrors = (testStats: TestStats): ReporterErrorDetails[] => {
+const collectErrors = (
+  testStats: TestStats | HookStats,
+): ReporterErrorDetails[] => {
   const errors = testStats.errors ?? (testStats.error ? [testStats.error] : [])
   return errors.map((error) => ({
-    message: error.message || String(error),
-    ...(error.stack ? { stack: error.stack } : {}),
+    message: stripVTControlCharacters(error.message || String(error)),
+    ...(error.stack ? { stack: stripVTControlCharacters(error.stack) } : {}),
   }))
 }
 
 const resolveBrowserIdentity = (
   capabilities: WebdriverIO.Capabilities,
 ): ReporterBrowserIdentity => {
-  const record = capabilities as Record<string, unknown>
+  const record = readCapabilities(capabilities)
   const name = readNonEmptyString(record.browserName) ?? 'unknown'
   const version =
     readNonEmptyString(record.browserVersion) ??

@@ -128,6 +128,128 @@ describe('report identity and media checks', () => {
       initialDiagnostics: [],
     })
 
+  it('reserves explicit IDs before title matching and never guesses for explicit null or unknown IDs', async () => {
+    const model = await report(
+      [entry('A', 'suite same title')],
+      [
+        outcome('legacy', 'suite same title'),
+        { ...outcome('skip'), manifestEntryId: null, status: 'skipped' },
+        { ...outcome('unknown'), manifestEntryId: 'missing' },
+        { ...outcome('actual'), manifestEntryId: 'A' },
+      ],
+    )
+    expect(model.items.map((item) => item.captureReason)).toEqual([
+      undefined,
+      'No recording hook ran for this outcome',
+      undefined,
+      'A',
+    ])
+    expect(model.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
+      'unmatched-test-outcome',
+      'unmatched-test-outcome',
+    ])
+  })
+
+  describe.each(['skipped', 'pending'] as const)(
+    'legacy %s outcomes',
+    (status) => {
+      it.each([
+        ['recorded', 'failed'],
+        ['discarded', 'passed'],
+        ['failed', 'failed'],
+        ['skipped', 'passed'],
+        ['skipped', 'failed'],
+      ] as const)(
+        'leaves a %s/%s entry for the same-title execution',
+        async (decision, result) => {
+          const actual = entry('actual', 'checkout click')
+          actual.capture.decision = decision
+          actual.result = result
+          const model = await report(
+            [actual],
+            [
+              { ...outcome('skip', 'checkout click'), status },
+              { ...outcome('ran', 'checkout click'), status: result },
+            ],
+          )
+          expect(model.items.map((item) => item.captureReason)).toEqual([
+            undefined,
+            'actual',
+          ])
+        },
+      )
+
+      it.each([
+        ['recorded', 'skipped'],
+        ['discarded', 'skipped'],
+        ['skipped', 'unknown'],
+      ] as const)('still matches a %s/%s skip', async (decision, result) => {
+        const skipped = entry('runtime skip')
+        skipped.capture.decision = decision
+        skipped.result = result
+        const model = await report([skipped], [{ ...outcome('skip'), status }])
+        expect(model.items.map((item) => item.captureReason)).toEqual([
+          'runtime skip',
+        ])
+        expect(model.diagnostics).toEqual([])
+      })
+    },
+  )
+
+  it('keeps retry anchors unique and resolves equal sort keys by browser', async () => {
+    const repeated = { ...outcome('retry'), attempt: 2 }
+    const model = await report(
+      [],
+      [{ ...repeated, browser: { name: 'edge' } }, repeated, repeated],
+    )
+    expect(model.items.map((item) => item.browser)).toEqual([
+      'chrome',
+      'chrome',
+      'edge',
+    ])
+    expect(new Set(model.items.map((item) => item.id)).size).toBe(3)
+  })
+
+  it.each([true, false])(
+    'keeps nested media local in historical entries (realpath supported %s)',
+    async (supported) => {
+      const outputDir = await fs.realpath(await createTempDir())
+      const outside = await createTempDir()
+      await fs.mkdir(path.join(outputDir, 'nested'))
+      await fs.writeFile(path.join(outputDir, 'nested', 'inside.webm'), 'video')
+      await fs.writeFile(path.join(outside, 'outside.webm'), 'video')
+      await fs.symlink(outside, path.join(outputDir, 'link'), 'junction')
+      if (!supported) {
+        vi.spyOn(fs, 'realpath').mockRejectedValue(
+          Object.assign(new Error('unsupported'), { code: 'UNKNOWN' }),
+        )
+      }
+      const source = entry('paths')
+      source.capture.segments = [
+        'nested/inside.webm',
+        'link/outside.webm',
+        path.join(outside, 'outside.webm'),
+        '../outside.webm',
+      ].map((file) => ({ path: file, mimeType: 'video/webm', size: 5 }))
+      const model = await createReportModel({
+        outputDir,
+        runId: 'identity-run',
+        run: createRun('identity-run', [source]),
+        fragments: [],
+        initialDiagnostics: [],
+      })
+      expect(model.items[0]?.media.map((item) => item.available)).toEqual([
+        true,
+        false,
+        false,
+        false,
+      ])
+      const html = renderStaticVideoReport(model)
+      expect(html).toContain('href="./nested/inside.webm"')
+      expect(html).not.toContain('href="./link/outside.webm"')
+    },
+  )
+
   it('prefers full names when outcomes arrive in a different suite order', async () => {
     const model = await report(
       [entry('A', 'suite A same title'), entry('B', 'suite B same title')],
@@ -853,6 +975,7 @@ describe('report identity and media checks', () => {
   it('checks shared media once with no more than eight outstanding filesystem operations', async () => {
     let active = 0
     let peak = 0
+    vi.spyOn(fs, 'realpath').mockImplementation(async (file) => String(file))
     const stat = vi.spyOn(fs, 'stat').mockImplementation(async () => {
       active += 1
       peak = Math.max(peak, active)

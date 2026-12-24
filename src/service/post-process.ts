@@ -2,12 +2,19 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { publishAtomicArtifact } from './artifact-integrity.js'
+import { nodeProcess, type ProcessBoundary, systemClock } from './boundaries.js'
 import type {
   DeferredMergeTask,
   DeferredTranscodeTask,
   OutputFormat,
   ResolvedTranscodeOptions,
 } from './constants.js'
+import { isFfmpegCloseUnconfirmed } from './ffmpeg-outcome.js'
+import type { RunFfmpegOptions } from './ffmpeg-runner.js'
+import {
+  type FileRemovalDependencies,
+  removeFileWithRetry,
+} from './file-removal.js'
 import { buildConcatList } from './paths.js'
 
 export const createDeferredTranscodeTask = (
@@ -146,6 +153,9 @@ export const buildConcatMergeArgs = (
   mergedPath: string,
 ): string[] => {
   return [
+    '-v',
+    'error',
+    '-xerror',
     '-n',
     '-f',
     'concat',
@@ -174,13 +184,21 @@ export const buildMediaValidationArgs = (inputPath: string): string[] => {
   ]
 }
 
+export type RunMediaProcess = (
+  args: string[],
+  operation: string,
+  options?: Pick<RunFfmpegOptions, 'errorOnly'>,
+) => Promise<boolean>
+
 export const mergeSegmentPathsToOutput = async (options: {
   deleteSegments: boolean
   ffmpegOperation: string
   mergedPath: string
   onPublished?: (outputPath: string) => void
   outputDir: string
-  runFfmpeg: (args: string[], operation: string) => Promise<boolean>
+  process?: ProcessBoundary
+  removal?: FileRemovalDependencies
+  runFfmpeg: RunMediaProcess
   segmentPaths: string[]
   warn: (message: string) => void
   writeFailureContext: string
@@ -200,7 +218,14 @@ export const mergeSegmentPathsToOutput = async (options: {
     return undefined
   }
 
+  const removal: FileRemovalDependencies = options.removal ?? {
+    clock: systemClock,
+    fileSystem: fs,
+    log: (_level, message) => warn(message),
+  }
   const publishedPath = await publishAtomicArtifact({
+    clock: removal.clock,
+    process: options.process ?? nodeProcess,
     desiredPath: mergedPath,
     ...(onPublished === undefined ? {} : { onPublished }),
     produce: async (temporaryPath) => {
@@ -218,6 +243,7 @@ export const mergeSegmentPathsToOutput = async (options: {
           `${path.parse(mergedPath).name}_concat_${randomUUID()}.txt`,
         ),
         ffmpegOperation,
+        removal,
         runFfmpeg,
         segmentPaths,
         temporaryPath,
@@ -229,6 +255,7 @@ export const mergeSegmentPathsToOutput = async (options: {
       runFfmpeg(
         buildMediaValidationArgs(temporaryPath),
         `${ffmpegOperation} validation`,
+        { errorOnly: true },
       ),
     warn,
   })
@@ -239,9 +266,7 @@ export const mergeSegmentPathsToOutput = async (options: {
   if (deleteSegments) {
     await Promise.all(
       segmentPaths.map((segmentPath) =>
-        fs.unlink(segmentPath).catch(() => {
-          /* best-effort cleanup */
-        }),
+        removeFileWithRetry(removal, segmentPath, 'merged segment'),
       ),
     )
   }
@@ -264,7 +289,8 @@ const copySingleSegment = async (
 const produceMergedArtifact = async (options: {
   concatListPath: string
   ffmpegOperation: string
-  runFfmpeg: (args: string[], operation: string) => Promise<boolean>
+  removal: FileRemovalDependencies
+  runFfmpeg: RunMediaProcess
   segmentPaths: string[]
   temporaryPath: string
   warn: (message: string) => void
@@ -287,14 +313,28 @@ const produceMergedArtifact = async (options: {
     return false
   }
 
+  let preserveList = false
   try {
     return await options.runFfmpeg(
       buildConcatMergeArgs(options.concatListPath, options.temporaryPath),
       options.ffmpegOperation,
+      { errorOnly: true },
     )
+  } catch (error) {
+    preserveList = isFfmpegCloseUnconfirmed(error)
+    if (preserveList) {
+      options.warn(
+        `[WdioPuppeteerVideoService] Preserved FFmpeg input list at ${options.concatListPath} while the merge may still be running.`,
+      )
+    }
+    throw error
   } finally {
-    await fs.unlink(options.concatListPath).catch(() => {
-      /* best-effort cleanup */
-    })
+    if (!preserveList) {
+      await removeFileWithRetry(
+        options.removal,
+        options.concatListPath,
+        'FFmpeg input list',
+      )
+    }
   }
 }

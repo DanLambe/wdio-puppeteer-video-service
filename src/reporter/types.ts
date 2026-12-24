@@ -10,7 +10,12 @@ export type ReporterTestStatus =
   | 'pending'
   | 'unknown'
 
-export type WdioPuppeteerVideoReporterOptions = Partial<Reporters.Options> & {
+// Keep WDIO's declared options without its catch-all for third-party reporters.
+export type WdioPuppeteerVideoReporterOptions = {
+  [K in keyof Reporters.Options as string extends K
+    ? never
+    : K]?: Reporters.Options[K]
+} & {
   /** Name of the generated static report beneath the service output directory. */
   reportFileName?: string
 }
@@ -28,6 +33,8 @@ export interface ReporterErrorDetails {
 export interface ReporterTestOutcome {
   uid: string
   /** null means no active recording. An absent ID permits legacy matching. */
+  manifestEntryId?: string | null
+  /** Legacy spec-only worker association. */
   specEntryId?: string | null
   scenarioRetry?: number
   runId: string
@@ -58,6 +65,8 @@ export interface ReporterFragmentV1 {
   startedAt: string
   completedAt: string
   outcomes: ReporterTestOutcome[]
+  /** Failed teardown hooks are diagnostics, separate from test outcomes. */
+  hookFailures?: string[]
   /**
    * Why the service never records this worker's browser, such as Firefox or
    * a multiremote session. Its outcomes have no manifest entries by design.
@@ -67,6 +76,7 @@ export interface ReporterFragmentV1 {
 
 export interface ReporterDiagnostic {
   code:
+    | 'failed-hook'
     | 'invalid-reporter-fragment'
     | 'missing-manifest'
     | 'invalid-manifest'

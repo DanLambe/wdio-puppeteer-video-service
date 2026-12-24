@@ -7,6 +7,11 @@ import {
   type ManifestToolVersions,
   validateVideoManifest,
 } from '../manifest.js'
+import { readPlainFileSnapshot } from './boundaries.js'
+import {
+  arePlainDirectories,
+  isSafeGlobalSlotRunId,
+} from './global-slot-directory.js'
 import type { ManifestRunContext } from './manifest-context.js'
 import { normalizeManifestPath } from './manifest-paths.js'
 
@@ -67,17 +72,19 @@ export class ManifestJournalWriter {
         await fs.appendFile(this.journalPath, line, 'utf8')
       }
     }
-    const writeTask = this.writeTask.then(write, write)
-    this.writeTask = writeTask
-    try {
-      await writeTask
-    } catch (error) {
-      if (this.writeTask === writeTask) {
-        this.writeTask = Promise.resolve()
-      }
+    // A concurrent flush must observe the same policy as the append.
+    const writeTask = this.writeTask.then(write, write).catch((error) => {
       this.onError('write the worker manifest journal', error)
       if (this.failurePolicy === 'error') {
         throw error
+      }
+    })
+    this.writeTask = writeTask
+    try {
+      await writeTask
+    } finally {
+      if (this.writeTask === writeTask) {
+        this.writeTask = Promise.resolve()
       }
     }
   }
@@ -114,6 +121,18 @@ export const getManifestJournalDirectory = (
   return path.join(getManifestRunDirectory(context), 'journals')
 }
 
+export const checkManifestDirectories = (
+  context: ManifestRunContext,
+): Promise<boolean> => {
+  if (!isSafeGlobalSlotRunId(context.runId)) {
+    throw new TypeError('Unsafe manifest run ID.')
+  }
+  return arePlainDirectories(
+    [context.outputDir, getManifestJournalDirectory(context)],
+    (directory) => `Refusing to access manifest directory ${directory}`,
+  )
+}
+
 export const createManifestJournalPath = (
   context: ManifestRunContext,
   cid: string,
@@ -127,6 +146,7 @@ export const createManifestJournalPath = (
 export const parseManifestJournals = async (
   context: ManifestRunContext,
 ): Promise<ParsedManifestJournals> => {
+  await checkManifestDirectories(context)
   const journalDirectory = getManifestJournalDirectory(context)
   const journalNames = await fs
     .readdir(journalDirectory)
@@ -171,7 +191,7 @@ const collectJournalFile = async (
   diagnostics: ManifestDiagnostic[],
   tools: Partial<ManifestToolVersions>,
 ): Promise<void> => {
-  const content = await fs.readFile(journalPath, 'utf8')
+  const { contents: content } = await readPlainFileSnapshot(journalPath)
   const lines = content.split('\n')
   const lastNonEmptyIndex = lines.findLastIndex(
     (line) => line.trim().length > 0,
@@ -219,10 +239,11 @@ const collectJournalLine = (options: {
     return
   }
   if (event.type === 'tools') {
-    Object.assign(options.tools, event.tools)
-    return
-  }
-  if (isValidManifestEntry(event.entry, options.context)) {
+    if (isValidToolUpdate(event.tools)) {
+      Object.assign(options.tools, event.tools)
+      return
+    }
+  } else if (isValidManifestEntry(event.entry, options.context)) {
     options.entries.set(event.entry.id, event.entry)
     return
   }
@@ -234,6 +255,32 @@ const collectJournalLine = (options: {
     ),
     line: options.index + 1,
   })
+}
+
+const toolKeys = new Set([
+  'service',
+  'node',
+  'webdriverio',
+  'puppeteer',
+  'ffmpeg',
+])
+
+const isValidToolUpdate = (
+  value: unknown,
+): value is Partial<ManifestToolVersions> => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+  const fields = Object.entries(value)
+  return (
+    fields.length > 0 &&
+    fields.every(
+      ([key, version]) =>
+        toolKeys.has(key) &&
+        typeof version === 'string' &&
+        version.trim().length > 0,
+    )
+  )
 }
 
 const parseJournalEvent = (line: string): ManifestJournalEvent | undefined => {

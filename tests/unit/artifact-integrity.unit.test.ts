@@ -13,8 +13,10 @@ import {
 import {
   type ClockBoundary,
   nodeFileSystem,
+  nodeProcess,
   type ProcessBoundary,
 } from '../../src/service/boundaries.js'
+import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
 
 const createClock = (): { clock: ClockBoundary; delays: number[] } => {
   let now = 0
@@ -67,29 +69,30 @@ describe('artifact integrity', () => {
       const desiredPath = path.join(tempDir, 'bounded.webm')
       const stats = await fs.stat(tempDir)
       const missing = Object.assign(new Error('missing'), { code: 'ENOENT' })
-      const stat = vi.spyOn(fs, 'stat').mockImplementation(async (filePath) => {
-        if (
-          mode === 'existing-output' ||
-          String(filePath).endsWith('.wdio-reserve')
-        ) {
+      const stat = vi.spyOn(fs, 'stat').mockImplementation(async () => {
+        if (mode === 'existing-output') {
           return stats
         }
         throw missing
       })
       const open = vi
-        .spyOn(fs, 'open')
+        .spyOn(nodeFileSystem, 'openExclusive')
         .mockRejectedValue(
           Object.assign(new Error('occupied'), { code: 'EEXIST' }),
         )
-      vi.spyOn(fs, 'readFile').mockResolvedValue(
-        JSON.stringify({ pid: process.pid }),
+      // Project one live reservation onto every candidate. Use a real
+      // handle for the lease snapshot and avoid creating 1,000 fixtures.
+      const occupied = path.join(tempDir, 'occupied')
+      await fs.writeFile(occupied, JSON.stringify({ pid: process.pid }))
+      const entry = await nodeFileSystem.lstat(occupied)
+      vi.spyOn(nodeFileSystem, 'lstat').mockResolvedValue(entry)
+      vi.spyOn(nodeFileSystem, 'openRead').mockImplementation(() =>
+        fs.open(occupied, 'r'),
       )
       await expect(reserveArtifactPath(desiredPath)).rejects.toBeInstanceOf(
         ArtifactPathExhaustedError,
       )
-      expect(stat).toHaveBeenCalledTimes(
-        ARTIFACT_PATH_CANDIDATE_LIMIT * (mode === 'existing-output' ? 1 : 2),
-      )
+      expect(stat).toHaveBeenCalledTimes(ARTIFACT_PATH_CANDIDATE_LIMIT)
       expect(open).toHaveBeenCalledTimes(
         mode === 'existing-output' ? 0 : ARTIFACT_PATH_CANDIDATE_LIMIT,
       )
@@ -125,21 +128,25 @@ describe('artifact integrity', () => {
   it('aborts on a metadata write failure and removes the exclusive candidate', async () => {
     const tempDir = await createTempDir(tempDirs)
     const desiredPath = path.join(tempDir, 'storage.webm')
-    const openFile = fs.open.bind(fs)
+    const openFile = nodeFileSystem.openExclusive
     const open = vi
-      .spyOn(fs, 'open')
-      .mockImplementation(async (filePath, flags, mode) => {
-        const handle = await openFile(filePath, flags, mode)
-        vi.spyOn(handle, 'write').mockRejectedValue(
-          Object.assign(new Error('disk full'), { code: 'ENOSPC' }),
-        )
+      .spyOn(nodeFileSystem, 'openExclusive')
+      .mockImplementation(async (filePath) => {
+        const handle = await openFile(filePath)
+        if (filePath === `${desiredPath}.wdio-reserve`) {
+          vi.spyOn(handle, 'write').mockRejectedValue(
+            Object.assign(new Error('disk full'), { code: 'ENOSPC' }),
+          )
+        }
         return handle
       })
     await expect(reserveArtifactPath(desiredPath)).rejects.toMatchObject({
       name: 'OwnedFileLeaseOperationalError',
       cause: { code: 'ENOSPC' },
     })
-    expect(open).toHaveBeenCalledOnce()
+    expect(
+      open.mock.calls.filter(([file]) => file.endsWith('.wdio-reserve')),
+    ).toHaveLength(1)
     expect(await fs.readdir(tempDir)).toEqual([])
   })
 
@@ -202,6 +209,113 @@ describe('artifact integrity', () => {
       'complete-media',
     )
   })
+
+  it.each(['produce', 'validate'])(
+    'keeps the temporary file when %s cannot confirm child close',
+    async (phase) => {
+      const directory = await createTempDir(tempDirs)
+      const desiredPath = path.join(directory, 'unconfirmed.mp4')
+      let temporary = ''
+      const warn = vi.fn()
+      await expect(
+        publishAtomicArtifact({
+          desiredPath,
+          produce: async (file) => {
+            temporary = file
+            await fs.writeFile(file, 'still in use')
+            if (phase === 'produce') {
+              throw new FfmpegCloseUnconfirmedError('encode')
+            }
+            return true
+          },
+          validate: async () => {
+            throw new FfmpegCloseUnconfirmedError('validate')
+          },
+          warn,
+        }),
+      ).resolves.toBeUndefined()
+      expect(await fs.readdir(directory)).toEqual([path.basename(temporary)])
+      expect(await fs.readFile(temporary, 'utf8')).toBe('still in use')
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(temporary))
+    },
+  )
+
+  it.each([
+    ['win32', 'EBUSY', true],
+    ['win32', 'EPERM', true],
+    ['win32', 'EXDEV', false],
+    ['linux', 'EPERM', false],
+  ] as const)(
+    'retries only Windows sharing failures for %s %s',
+    async (platform, code, retries) => {
+      const directory = await createTempDir(tempDirs)
+      const desiredPath = path.join(directory, 'locked.webm')
+      const { clock, delays } = createClock()
+      const link = fs.link.bind(fs)
+      let attempts = 0
+      vi.spyOn(fs, 'link').mockImplementation(async (source, target) => {
+        if (target === desiredPath && ++attempts === 1) {
+          throw Object.assign(new Error(code), { code })
+        }
+        return link(source, target)
+      })
+      const published = await publishAtomicArtifact({
+        clock,
+        desiredPath,
+        process: { ...nodeProcess, platform },
+        produce: async (file) => {
+          await fs.writeFile(file, 'locked')
+          return true
+        },
+        validate: async () => true,
+        warn: vi.fn(),
+      })
+      expect(published).toBe(retries ? desiredPath : undefined)
+      expect(attempts).toBe(retries ? 2 : 1)
+      expect(delays).toHaveLength(retries ? 1 : 0)
+      expect(await fs.readdir(directory)).toEqual(
+        retries ? ['locked.webm'] : [],
+      )
+    },
+  )
+
+  it.each([true, false])(
+    'uses the injected lease clock and retries temporary cleanup (published: %s)',
+    async (valid) => {
+      const directory = await createTempDir(tempDirs)
+      const desiredPath = path.join(directory, 'cleanup.webm')
+      const { clock, delays } = createClock()
+      let createdAt: number | undefined
+      let temporary: string | undefined
+      const unlink = fs.unlink.bind(fs)
+      let attempts = 0
+      vi.spyOn(fs, 'unlink').mockImplementation(async (file) => {
+        if (file === temporary && ++attempts === 1) {
+          throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+        }
+        return unlink(file)
+      })
+      const result = await publishAtomicArtifact({
+        clock,
+        desiredPath,
+        produce: async (file) => {
+          temporary = file
+          createdAt = JSON.parse(
+            await fs.readFile(`${desiredPath}.wdio-reserve`, 'utf8'),
+          ).createdAt
+          await fs.writeFile(file, 'temporary')
+          return true
+        },
+        validate: async () => valid,
+        warn: vi.fn(),
+      })
+      expect(createdAt).toBe(0)
+      expect(result).toBe(valid ? desiredPath : undefined)
+      expect(attempts).toBe(2)
+      expect(delays).toHaveLength(1)
+      expect(await fs.readdir(directory)).toEqual(valid ? ['cleanup.webm'] : [])
+    },
+  )
 
   it('removes corrupt partial output and preserves source media', async () => {
     const tempDir = await createTempDir(tempDirs)
@@ -316,6 +430,37 @@ describe('artifact integrity', () => {
       'replacement-owner',
     )
     await expect(fs.stat(desiredPath)).rejects.toThrow()
+  })
+
+  it('checks ownership again before retrying a hard link', async () => {
+    const tempDir = await createTempDir(tempDirs)
+    const desiredPath = path.join(tempDir, 'retry.webm')
+    const reservation = `${desiredPath}.wdio-reserve`
+    const { clock } = createClock()
+    const link = vi.spyOn(fs, 'link').mockImplementationOnce(async () => {
+      await fs.writeFile(reservation, 'replacement-owner')
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    })
+    const warn = vi.fn()
+    await expect(
+      publishAtomicArtifact({
+        clock,
+        desiredPath,
+        process: { ...nodeProcess, platform: 'win32' },
+        produce: async (file) => {
+          await fs.writeFile(file, 'media')
+          return true
+        },
+        validate: async () => true,
+        warn,
+      }),
+    ).resolves.toBeUndefined()
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('ownership changed'),
+    )
+    expect(link).toHaveBeenCalledOnce()
+    expect(await fs.readdir(tempDir)).toEqual([path.basename(reservation)])
+    expect(await fs.readFile(reservation, 'utf8')).toBe('replacement-owner')
   })
 
   it('rejects empty output and catches producer exceptions', async () => {

@@ -371,6 +371,7 @@ describe('Segment life cycle', () => {
     )
     expect(finalized).toEqual({
       deferred: false,
+      processingOperation: 'merge',
       paths: [mergedPath],
       tabs: new Map([
         [1, { contextId: 'tab-a', ordinal: 1, reason: 'start' }],
@@ -665,9 +666,10 @@ describe('Segment processing failure at the end of a kept recording', () => {
       await expect(ended).rejects.toBe(error)
       expect(reporting.completeCurrent).toHaveBeenCalledOnce()
       expect(reporting.completeCurrent).toHaveBeenCalledWith({
-        decision: 'failed',
+        decision: 'recorded',
         paths: files,
         processingOutcome: 'failed',
+        processingOperation: 'transcode',
         reason: (error as Error).message,
         result: 'failed',
         tabs: THREE_TABS,
@@ -717,7 +719,8 @@ describe('Segment processing failure at the end of a kept recording', () => {
       await expect(reporting.endFailedTest()).rejects.toBe(failure())
 
       expect(reporting.completeCurrent.mock.calls[0]?.[0]).toMatchObject({
-        decision: 'failed',
+        decision: 'recorded',
+        processingOutcome: 'failed',
         tabs: THREE_TABS,
       })
       expect(reporting.attach).toHaveBeenCalledOnce()
@@ -740,6 +743,8 @@ describe('Segment processing failure at the end of a kept recording', () => {
 
     expect(reporting.completeCurrent).toHaveBeenCalledWith(
       expect.objectContaining({
+        decision: 'failed',
+        processingOutcome: 'failed',
         paths: files,
         tabs: new Map([
           [1, THREE_TABS.get(1)],
@@ -750,7 +755,7 @@ describe('Segment processing failure at the end of a kept recording', () => {
     expect(reporting.attach).toHaveBeenCalledExactlyOnceWith(files, false)
   })
 
-  it('keeps the existing warn-policy report when a transcode reports failure', async () => {
+  it('records warn-only transcode failure and attaches every surviving part', async () => {
     const harness = createHarness({ processing: MP4 })
     failTranscodeOf(harness, 2, 'returns')
     const reporting = createReportingCoordinator(harness)
@@ -767,7 +772,8 @@ describe('Segment processing failure at the end of a kept recording', () => {
       expect.objectContaining({
         decision: 'recorded',
         paths: files,
-        processingOutcome: 'completed',
+        processingOutcome: 'failed',
+        processingOperation: 'transcode',
         tabs: THREE_TABS,
       }),
     )

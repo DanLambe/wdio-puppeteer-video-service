@@ -1,6 +1,10 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { isVideoManifest, type VideoManifestV1 } from '../manifest.js'
+import {
+  type OutputRootKind,
+  resolveConfiguredDirectory,
+} from '../service/global-slot-directory.js'
 import { writeFileAtomically } from './atomic-write.js'
 import { readReporterFragments } from './fragments.js'
 import { renderStaticVideoReport } from './html-renderer.js'
@@ -11,6 +15,7 @@ const MANIFEST_FILE_NAME = 'manifest.json'
 
 export interface GenerateVideoReportOptions {
   readonly outputDir: string
+  readonly rootKind?: OutputRootKind
   readonly runId: string
   readonly manifest?: unknown
 }
@@ -29,10 +34,14 @@ interface ResolvedManifest {
 export const generateVideoReportForRun = async (
   options: GenerateVideoReportOptions,
 ): Promise<GeneratedVideoReport | undefined> => {
-  const outputDir = path.resolve(options.outputDir)
+  const outputDir =
+    options.rootKind === 'plain'
+      ? path.resolve(options.outputDir)
+      : await resolveConfiguredDirectory(options.outputDir)
   const { fragments, invalidFiles } = await readReporterFragments(
     outputDir,
     options.runId,
+    'plain',
   )
   if (fragments.length === 0 && invalidFiles.length === 0) {
     return undefined

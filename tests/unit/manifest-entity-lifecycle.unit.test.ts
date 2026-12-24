@@ -461,7 +461,7 @@ const createReloadingWorker = async (
       // The recorder members the capture engine reads.
       return {
         frameCount: 2,
-        ffmpegResult: { code: 0, signal: null },
+        ffmpegResult: { code: 0, diagnostic: '', signal: null },
         incompleteReason: undefined,
         output: { kind: 'encoder', outputPath: start.outputPath },
         queueStats: {

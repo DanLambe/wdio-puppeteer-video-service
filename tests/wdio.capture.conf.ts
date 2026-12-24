@@ -130,7 +130,7 @@ export const config: WebdriverIO.Config = {
         capture,
         processing: {
           format,
-          mp4Mode: 'transcode',
+          mp4Mode: format === 'mp4' ? 'transcode' : 'auto',
           ...(mode === 'filtered-mp4'
             ? { transcode: { ffmpegArgs: ['-vf', 'scale=320:240'] } }
             : {}),

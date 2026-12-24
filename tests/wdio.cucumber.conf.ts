@@ -59,10 +59,7 @@ type CucumberFilterMode = 'include-tag' | 'exclude-tag'
 const filterMode = process.env.WDIO_CUCUMBER_FILTER_MODE as
   | CucumberFilterMode
   | undefined
-// WDIO's live Cucumber hook payload does not expose feature tags in a
-// shape the service recognizes. Preserve that behavior until the filter API
-// and its framework adapters are intentionally revised in a later chunk.
-const expectZeroVideos = filterMode === 'include-tag'
+const expectZeroVideos = filterMode === 'exclude-tag'
 
 const resolveServiceFilterOptions = (
   mode: CucumberFilterMode | undefined,

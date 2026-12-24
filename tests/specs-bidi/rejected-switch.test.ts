@@ -4,8 +4,9 @@ const pauseForRecording = async (ms = 1200) => {
   await browser.pause(ms)
 }
 
-// A rejected switch leaves WebdriverIO's current context on the closed window,
-// so this test has a spec file, and a browser session, of its own.
+// A rejected switch leaves WebdriverIO's current context on the closed window
+// (WebdriverIO #16385), so these tests have a spec file, and a browser session,
+// of their own.
 describe('Video Recording Service E2E Verification - Rejected Switch (BiDi)', () => {
   it('should return to its window when a switch to a closed one is rejected', async () => {
     const page = await browser.url('/color/red')
@@ -22,7 +23,8 @@ describe('Video Recording Service E2E Verification - Rejected Switch (BiDi)', ()
     await browser.switchToWindow(page.contextId)
     await pauseForRecording()
 
-    // Close the blue tab outside WDIO, so the recorder still knows its handle.
+    // CDP sees the close before the cached BiDi tree does. The recorder must
+    // keep the red segment running while WDIO rejects the stale handle.
     const pages = await (await browser.getPuppeteer()).pages()
     const blue = pages.find((candidate) =>
       candidate.url().endsWith('/color/blue'),
@@ -42,5 +44,21 @@ describe('Video Recording Service E2E Verification - Rejected Switch (BiDi)', ()
 
     expect(rejected).toBe(true)
     await expect(page.$('#keys')).toHaveText('x')
+  })
+
+  // Runs in the session the test above left with a stale context.
+  it('should record the test after a rejected switch', async () => {
+    await browser.switchToWindow(await browser.getWindowHandle())
+    const page = await browser.url('/color/green')
+    await pauseForRecording(2000)
+
+    const tab = heldContext(
+      await browser.newWindow(
+        new URL('/color/blue', await page.getUrl()).href,
+        { type: 'tab' },
+      ),
+    )
+    await tab.$('#act').click()
+    await pauseForRecording()
   })
 })

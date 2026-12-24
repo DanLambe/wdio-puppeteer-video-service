@@ -4,6 +4,69 @@ import { resolveServiceConfiguration } from '../../src/service/options.js'
 import type { WdioPuppeteerVideoServiceOptions } from '../../src/types.js'
 
 describe('service option resolution', () => {
+  it.each([
+    { transcode: { enabled: true } },
+    { format: 'webm', transcode: { enabled: true } },
+    { format: 'webm', mp4Mode: 'direct' },
+    { mp4Mode: 'transcode' },
+    { format: 'mp4', mp4Mode: 'direct', transcode: { enabled: true } },
+  ] as const)('rejects incompatible processing options %j', (processing) => {
+    expect(() => resolveServiceConfiguration({ processing })).toThrow(
+      /^\[WdioPuppeteerVideoService\] .*processing\./u,
+    )
+  })
+
+  it.each([
+    { format: 'webm', mp4Mode: 'auto' },
+    { format: 'mp4', mp4Mode: 'auto', transcode: { enabled: true } },
+    { format: 'mp4', mp4Mode: 'transcode' },
+    { format: 'mp4', mp4Mode: 'transcode', transcode: { enabled: false } },
+    { format: 'mp4', mp4Mode: 'direct' },
+  ] as const)('accepts compatible processing options %j', (processing) => {
+    expect(
+      resolveServiceConfiguration({ processing }).options.processing,
+    ).toMatchObject(processing)
+  })
+
+  it('copies readonly filters and preserves each FFmpeg argument verbatim', () => {
+    const tags = [' @Checkout '] as const
+    const args = ['-metadata', 'title= demo '] as const
+    const { options } = resolveServiceConfiguration({
+      recording: { filters: { includeTags: tags } },
+      processing: { format: 'mp4', transcode: { ffmpegArgs: args } },
+    })
+    expect(options.recording.filters.includeTags).toEqual(['@checkout'])
+    expect(options.processing.transcode.ffmpegArgs).toEqual(args)
+    expect(options.processing.transcode.ffmpegArgs).not.toBe(args)
+    expect(Object.isFrozen(tags)).toBe(false)
+    expect(Object.isFrozen(args)).toBe(false)
+  })
+
+  it('checks a crop against the explicit viewport before scaling', () => {
+    const crop = { x: 20, y: 10, width: 80, height: 40 }
+    const viewport = { width: 100, height: 50 }
+    expect(() =>
+      resolveServiceConfiguration({
+        capture: { crop, viewport, scale: 0.5 },
+      }),
+    ).not.toThrow()
+    for (const outside of [
+      { ...crop, x: 21 },
+      { ...crop, y: 11 },
+    ]) {
+      expect(() =>
+        resolveServiceConfiguration({
+          capture: { crop: outside, viewport, scale: 2 },
+        }),
+      ).toThrow(/capture\.crop.*capture\.viewport/u)
+      expect(() =>
+        resolveServiceConfiguration({
+          capture: { crop: outside, viewport: 'current' },
+        }),
+      ).not.toThrow()
+    }
+  })
+
   it('resolves the canonical grouped defaults', () => {
     const resolved = resolveServiceConfiguration({}, 'linux')
 
@@ -110,6 +173,32 @@ describe('service option resolution', () => {
       }).options.integrations.allure,
     ).toEqual({ attach: 'retained', maxBytes: 42 })
   })
+
+  it('explains the implicit CI timing default when Allure needs an override', () => {
+    expect(() =>
+      resolveServiceConfiguration({
+        profile: 'ci',
+        integrations: { allure: {} },
+      }),
+    ).toThrow(
+      /"ci" profile defaults to "after-worker".*explicitly to "after-test"/u,
+    )
+  })
+
+  it.each(['default', 'parallel', 'ci'] as const)(
+    'reports explicit after-worker timing without blaming a profile default on %s',
+    (profile) => {
+      expect(() =>
+        resolveServiceConfiguration({
+          profile,
+          integrations: { allure: {} },
+          processing: { timing: 'after-worker' },
+        }),
+      ).toThrow(
+        /^(?!.*"ci").*integrations\.allure requires processing\.timing to be "after-test"/u,
+      )
+    },
+  )
 
   it('keeps the CI transcode at a smaller, lower quality CRF', () => {
     // The fast preset is a near free speed win and applies everywhere. Dropping

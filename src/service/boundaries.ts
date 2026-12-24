@@ -1,3 +1,4 @@
+import { type BigIntStats, constants } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
 import fs from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -29,14 +30,21 @@ export interface FileStatsBoundary {
 }
 
 export interface FileSystemBoundary {
+  lstat(filePath: string): Promise<BigIntStats>
   mkdir(dirPath: string): Promise<void>
+  mkdirExclusive(dirPath: string): Promise<void>
   openExclusive(filePath: string): Promise<FileHandle>
-  readText(filePath: string): Promise<string>
+  openRead(filePath: string): Promise<FileHandle>
+  readdir(dirPath: string): Promise<string[]>
+  rename(from: string, to: string): Promise<void>
+  rmdir(dirPath: string): Promise<void>
   stat(filePath: string): Promise<FileStatsBoundary>
   unlink(filePath: string): Promise<void>
 }
 
 export interface ProcessBoundary {
+  /** Enable same-PID recovery only for leases shared across launcher runs. */
+  readonly startedAt?: number
   readonly pid: number
   readonly platform: NodeJS.Platform
   environment(name: string): string | undefined
@@ -70,21 +78,56 @@ export const systemClock: ClockBoundary = {
 }
 
 export const nodeFileSystem: FileSystemBoundary = {
+  lstat: (filePath) => fs.lstat(filePath, { bigint: true }),
   async mkdir(dirPath): Promise<void> {
     await fs.mkdir(dirPath, { recursive: true })
   },
+  mkdirExclusive: (dirPath) => fs.mkdir(dirPath),
   async openExclusive(filePath): Promise<FileHandle> {
     return fs.open(filePath, 'wx')
   },
-  async readText(filePath): Promise<string> {
-    return fs.readFile(filePath, 'utf8')
+  openRead(filePath): Promise<FileHandle> {
+    const flags =
+      process.platform === 'win32'
+        ? constants.O_RDONLY
+        : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    return fs.open(filePath, flags)
   },
+  readdir: (dirPath) => fs.readdir(dirPath),
+  rename: (from, to) => fs.rename(from, to),
+  rmdir: (dirPath) => fs.rmdir(dirPath),
   async stat(filePath): Promise<FileStatsBoundary> {
     return fs.stat(filePath)
   },
   async unlink(filePath): Promise<void> {
     await fs.unlink(filePath)
   },
+}
+
+/** Bind identity and contents to one handle, refusing links and special files. */
+export const readPlainFileSnapshot = async (
+  filePath: string,
+  fileSystem: FileSystemBoundary = nodeFileSystem,
+): Promise<{ contents: string; stats: BigIntStats }> => {
+  const entry = await fileSystem.lstat(filePath)
+  if (entry.isSymbolicLink() || !entry.isFile()) {
+    throw new TypeError('Expected a plain file.')
+  }
+  const handle = await fileSystem.openRead(filePath)
+  try {
+    const stats = await handle.stat({ bigint: true })
+    if (!stats.isFile()) {
+      throw new TypeError('Expected a plain file.')
+    }
+    if (entry.dev !== stats.dev || entry.ino !== stats.ino) {
+      throw Object.assign(new Error('File changed during open.'), {
+        code: 'EAGAIN',
+      })
+    }
+    return { contents: await handle.readFile('utf8'), stats }
+  } finally {
+    await handle.close()
+  }
 }
 
 export const nodeDiskSpace: DiskSpaceBoundary = {

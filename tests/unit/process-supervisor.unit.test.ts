@@ -30,6 +30,16 @@ describe('FFmpeg process supervisor', () => {
     vi.useRealTimers()
   })
 
+  it.each([{ exitCode: 0 }, { signalCode: 'SIGKILL' as const }])(
+    'never targets an exited Windows PID (%j) while waiting on stdio',
+    async (exit) => {
+      const child = Object.assign(new FakeProcess(), { pid: 42, ...exit })
+      await terminateFfmpegProcessTree(child, true, { platform: 'win32' })
+      expect(spawnMock).not.toHaveBeenCalled()
+      expect(child.kill).not.toHaveBeenCalled()
+    },
+  )
+
   it('spawns the default hidden Windows taskkill helper', async () => {
     const process = new FakeProcess()
     process.pid = 4321

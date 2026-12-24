@@ -604,11 +604,11 @@ const expectSafeRelativePath = (
 ): void => {
   if (
     typeof value !== 'string' ||
-    value.length === 0 ||
-    value.startsWith('/') ||
     /^[a-z]:/iu.test(value) ||
-    value.split('/').includes('..') ||
-    value.includes('\\')
+    /[\\\p{Cc}]/u.test(value) ||
+    value
+      .split('/')
+      .some((part) => !part.trim() || part === '.' || part === '..')
   ) {
     errors.push(`${location} must be a normalized relative path`)
   }

@@ -386,8 +386,8 @@ describe('Puppeteer screencast capture controls', () => {
     })
   })
 
-  it.each(['current', { width: 800, height: 600 }] as const)(
-    'adds crop guidance and preserves the cause with viewport %j',
+  it.each(['current', { width: 1024, height: 600 }] as const)(
+    'preserves the cause when the actual viewport is smaller than expected with %j',
     async (viewport) => {
       const failure = new Error(
         '`crop.width` cannot be larger than the viewport width (800).',

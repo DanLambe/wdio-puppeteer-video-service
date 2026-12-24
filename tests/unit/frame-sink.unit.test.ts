@@ -1,11 +1,16 @@
 import type { ChildProcess } from 'node:child_process'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, getEventListeners } from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { ClockBoundary } from '../../src/service/boundaries.js'
+import { FFMPEG_TERMINATION_HELPER_TIMEOUT_MS } from '../../src/service/constants.js'
+import {
+  FFMPEG_CLOSE_TIMEOUT_MS,
+  FfmpegCloseUnconfirmedError,
+} from '../../src/service/ffmpeg-outcome.js'
 import {
   EncoderSink,
   type ScreencastSpool,
@@ -80,6 +85,129 @@ const createChild = (highWaterMark = 1) => {
 }
 
 describe('encoder sink', () => {
+  it('does not accumulate reactions on a long-lived encoder or cancellation signal', async () => {
+    const fake = createChild()
+    const sink = new EncoderSink(fake.child)
+    const controller = new AbortController()
+    const observeClose = vi.spyOn(sink.closed, 'then')
+    const observeFailure = vi.spyOn(sink.failed, 'then')
+    for (let index = 0; index < 100; index += 1) {
+      fake.stall()
+      expect(sink.write(Buffer.from('block'))).toBe(false)
+      const waiting = sink.waitForDrain(controller.signal)
+      expect(fake.child.stdin?.listenerCount('drain')).toBe(1)
+      fake.release()
+      await waiting
+      expect(fake.child.stdin?.listenerCount('drain')).toBe(0)
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+    }
+    expect(observeClose).not.toHaveBeenCalled()
+    expect(observeFailure).not.toHaveBeenCalled()
+    await sink.end()
+  })
+
+  it('does not miss a drain or cancellation that preceded the wait', async () => {
+    const fake = createChild()
+    const sink = new EncoderSink(fake.child)
+    fake.stall()
+    sink.write(Buffer.from('block'))
+    fake.release()
+    await settle()
+    const drained = sink.waitForDrain()
+    expect(fake.child.stdin?.listenerCount('drain')).toBe(0)
+    await drained
+    fake.stall()
+    sink.write(Buffer.from('block'))
+    const cancelled = sink.waitForDrain(AbortSignal.abort())
+    expect(fake.child.stdin?.listenerCount('drain')).toBe(0)
+    await cancelled
+    fake.release()
+    await sink.end()
+  })
+
+  it('settles an in-flight end after forced termination without claiming a confirmed close', async () => {
+    vi.useFakeTimers()
+    try {
+      const fake = createChild()
+      const stderr = fake.child.stderr as PassThrough
+      vi.spyOn(stderr, 'destroy').mockReturnValue(stderr)
+      const sink = new EncoderSink(fake.child, {
+        terminateProcessTree: async () => {},
+      })
+      fake.stall()
+      sink.write(Buffer.from('block'))
+      const ended = vi.fn()
+      const closed = vi.fn()
+      void sink.closed.then(closed)
+      void sink.end().then(ended)
+      const abort = sink.abort()
+      await vi.advanceTimersByTimeAsync(FFMPEG_CLOSE_TIMEOUT_MS)
+      await abort
+      expect(ended).toHaveBeenCalledOnce()
+      expect(closed).not.toHaveBeenCalled()
+      expect(stderr.destroy).toHaveBeenCalledOnce()
+      expect(() =>
+        stderr.emit('error', new Error('late pipe failure')),
+      ).not.toThrow()
+      stderr.emit('close')
+      expect(stderr.listenerCount('error')).toBe(0)
+      expect(sink.result.closeUnconfirmed).toBeInstanceOf(
+        FfmpegCloseUnconfirmedError,
+      )
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('bounds a stuck termination helper separately from waiting for child close', async () => {
+    vi.useFakeTimers()
+    try {
+      const fake = createChild()
+      const helper = Promise.withResolvers<void>()
+      const sink = new EncoderSink(fake.child, {
+        terminateProcessTree: () => helper.promise,
+      })
+      const settled = vi.fn()
+      const abort = sink.abort().then(settled)
+      await vi.advanceTimersByTimeAsync(FFMPEG_TERMINATION_HELPER_TIMEOUT_MS)
+      expect(settled).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(FFMPEG_CLOSE_TIMEOUT_MS)
+      expect(settled).toHaveBeenCalledOnce()
+      expect(sink.result.closeUnconfirmed).toBeInstanceOf(
+        FfmpegCloseUnconfirmedError,
+      )
+      helper.resolve()
+      await abort
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not terminate an exited startup PID while waiting for the last stderr bytes', async () => {
+    const fake = createChild()
+    const terminateProcessTree = vi.fn(async () => {})
+    const sink = new EncoderSink(fake.child, { terminateProcessTree }, true)
+    Object.assign(fake.child, { exitCode: 7 })
+    fake.child.emit('exit', 7)
+    const cleanup = sink.abort()
+    fake.child.stderr?.emit('data', Buffer.from('encoder failed'))
+    fake.child.emit('close', 7)
+    await cleanup
+    expect(terminateProcessTree).not.toHaveBeenCalled()
+    expect(sink.result.diagnostic).toBe('encoder failed')
+    expect(sink.result.closeUnconfirmed).toBeUndefined()
+  })
+
+  it('identifies an exit after startup as a recording failure', async () => {
+    const fake = createChild()
+    const sink = new EncoderSink(fake.child, {}, true)
+    sink.markStarted()
+    fake.exit(7)
+    expect((await sink.failed).message).toContain('while recording')
+  })
+
   it('hands bytes to FFmpeg and reports its backpressure and drain', async () => {
     const fake = createChild()
     const sink = new EncoderSink(fake.child)
@@ -238,6 +366,33 @@ afterAll(async () => {
 })
 
 describe('spool sink', () => {
+  it('cancels pending drain and flush waits and skips a flush already completed', async () => {
+    const file = createFakeFile()
+    const sink = new SpoolSink(
+      { path: 'spool.mkv', settings },
+      { openFile: file.open },
+    )
+    file.stall()
+    sink.write(Buffer.from('pending'))
+    const controller = new AbortController()
+    const resumed = vi.fn()
+    void sink.waitForFlush(controller.signal).then(resumed)
+    void sink.waitForDrain(controller.signal).then(resumed)
+    await settle()
+    expect(resumed).not.toHaveBeenCalled()
+    controller.abort()
+    await settle()
+    expect(resumed).toHaveBeenCalledTimes(2)
+    expect(file.stream.listenerCount('drain')).toBe(0)
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+    file.release()
+    await settle()
+    void sink.waitForFlush().then(resumed)
+    await settle()
+    expect(resumed).toHaveBeenCalledTimes(3)
+    await sink.end()
+  })
+
   it('writes a new file and counts the bytes it flushed', async () => {
     const spoolPath = path.join(directory, 'written.mkv')
     const sink = new SpoolSink({ path: spoolPath, settings })

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { systemClock } from '../../src/service/boundaries.js'
 import {
   type FramesFileMoveOptions,
   moveSpoolToFramesFile,
@@ -97,16 +98,65 @@ describe('moveSpoolToFramesFile', () => {
     ])
   })
 
+  it('does not treat a symlink to a multiply linked spool as recovered frames', async () => {
+    const spool = await writeSpool()
+    const frames = path.join(directory, 'retry.frames.mkv')
+    await fs.link(spool, path.join(directory, 'other.mkv'))
+    // File symlinks on Windows require elevated permissions. Simulate a
+    // matching stat with a non-file lstat there, even without that privilege.
+    if (process.platform === 'win32') {
+      await fs.link(spool, frames)
+      const lstat = fs.lstat.bind(fs)
+      vi.spyOn(fs, 'lstat').mockImplementation((async (filePath: string) => {
+        const stats = await lstat(filePath, { bigint: true })
+        if (filePath === frames) {
+          stats.isFile = () => false
+        }
+        return stats
+      }) as typeof fs.lstat)
+    } else {
+      await fs.symlink(spool, frames)
+    }
+    const moved = await move()
+    const recovered = path.join(directory, 'retry_run2.frames.mkv')
+    expect(moved).toEqual({ framesPath: recovered, spoolRemoved: true })
+    expect(await fs.readFile(recovered, 'utf8')).toBe('frames')
+  })
+
+  it.each(['EBUSY', 'EPERM'])(
+    'bounds Windows %s retries and leaves the spool available',
+    async (code) => {
+      const spool = await writeSpool()
+      const failure = Object.assign(new Error(code), { code })
+      const delay = vi.fn(async () => {})
+      const linkFile = vi.fn(async () => {
+        throw failure
+      })
+      const moved = await move({
+        platform: 'win32',
+        clock: { ...systemClock, delay },
+        linkFile,
+      })
+      expect(moved).toEqual({ error: failure })
+      expect(delay.mock.calls.length).toBeGreaterThan(0)
+      expect(delay.mock.calls.length).toBeLessThan(10)
+      expect(linkFile).toHaveBeenCalledTimes(delay.mock.calls.length + 1)
+      expect(await fs.readFile(spool, 'utf8')).toBe('frames')
+      expect(await outputFiles()).toEqual([])
+      expect(await move()).toMatchObject({ spoolRemoved: true })
+    },
+  )
+
   it('treats a taken name as a collision when the file system reports no file id', async () => {
     await writeSpool()
     await move({ removeSpool: async () => false })
-    const realStat = fs.stat.bind(fs)
-    vi.spyOn(fs, 'stat').mockImplementation((async (filePath: string) => {
+    const realStat = fs.lstat.bind(fs)
+    vi.spyOn(fs, 'lstat').mockImplementation((async (filePath: string) => {
       const stats = await realStat(filePath, { bigint: true })
       return Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, {
         ino: 0n,
       })
-    }) as unknown as typeof fs.stat)
+    }) as unknown as typeof fs.lstat)
 
     const moved = await move()
 
@@ -119,9 +169,15 @@ describe('moveSpoolToFramesFile', () => {
   it('treats a taken name it cannot inspect as a collision', async () => {
     await writeSpool()
     await move({ removeSpool: async () => false })
-    vi.spyOn(fs, 'stat').mockRejectedValue(
-      Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }),
-    )
+    const lstat = fs.lstat.bind(fs)
+    vi.spyOn(fs, 'lstat').mockImplementation((async (filePath: string) => {
+      if (filePath !== spoolPath()) {
+        throw Object.assign(new Error('EACCES: permission denied'), {
+          code: 'EACCES',
+        })
+      }
+      return lstat(filePath, { bigint: true })
+    }) as typeof fs.lstat)
 
     const moved = await move()
 
@@ -144,5 +200,24 @@ describe('moveSpoolToFramesFile', () => {
     expect(moved).toEqual({ error: failure })
     expect(await fs.readFile(spoolPath(), 'utf8')).toBe('frames')
     expect(await outputFiles()).toEqual([])
+  })
+
+  it('refuses a linked spool before creating a frames file', async () => {
+    const source = path.join(directory, 'outside')
+    await fs.mkdir(source)
+    await fs.mkdir(path.dirname(spoolPath()))
+    await fs.symlink(
+      source,
+      spoolPath(),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+    const linkFile = vi.fn(fs.link)
+    const removeSpool = vi.fn(unlinkSpool)
+    expect(await move({ linkFile, removeSpool })).toMatchObject({
+      error: expect.any(Error),
+    })
+    expect(linkFile).not.toHaveBeenCalled()
+    expect(removeSpool).not.toHaveBeenCalled()
+    expect((await fs.lstat(spoolPath())).isSymbolicLink()).toBe(true)
   })
 })

@@ -161,6 +161,40 @@ jobs:
           ffmpeg -version | head -1
           FFMPEG_PATH=/usr/bin/ffmpeg corepack npm run test:integration:timeline
 
+  # Kept MP4 recordings are written directly only by an FFmpeg that accepts
+  # `-movflags hybrid_fragmented` (7.1+). ffmpeg-static is older, so without
+  # this job the direct-MP4 tests are skipped everywhere.
+  ffmpeg-direct-mp4:
+    name: Direct MP4 timeline (Ubuntu 26.04 FFmpeg)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Setup Node.js
+        uses: ./.github/actions/setup-node
+
+      - name: Install Dependencies Without Scripts
+        run: corepack npm ci --ignore-scripts
+
+      - name: Check Install Script Approvals
+        run: corepack npm run check:install-scripts
+
+      - name: Rebuild Required Binary Dependencies
+        run: corepack npm rebuild esbuild
+
+      - name: Install Distribution FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Verify Direct MP4 Frame Timeline
+        env:
+          FFMPEG_PATH: /usr/bin/ffmpeg
+          WDIO_REQUIRE_DIRECT_MP4: '1'
+        run: |
+          ffmpeg -version | head -1
+          corepack npm run test:integration:timeline
+
   chrome-protocol:
     name: Chrome ${{ matrix.protocol }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -239,7 +273,7 @@ jobs:
   support-floor:
     name: Minimum WDIO And Puppeteer E2E
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -266,6 +300,18 @@ jobs:
 
       - name: Run Minimum Peer BiDi Capture
         run: corepack npm run test:e2e:capture:bidi
+
+      # Includes a switch to a closed tab, after which WebdriverIO's root
+      # commands target a stale context (WebdriverIO #16385).
+      - name: Run Minimum Peer Tab Following
+        run: corepack npm run test:e2e
+
+      # Every page lookup by target id is made to miss, so each tab must be
+      # found by its marker.
+      - name: Verify Tab Following Without Matching Target Ids
+        env:
+          WDIO_FORCE_TARGET_MISS: '1'
+        run: corepack npm run test:e2e
 
       - name: Verify Retained Media Dimensions
         run: corepack npm run test:e2e:capture:metadata
@@ -340,6 +386,11 @@ jobs:
         include:
           - framework: mocha
             command: test:e2e:both
+          - framework: mocha experimental BiDi commands
+            command: test:e2e:experimental
+          - framework: mocha without matching target ids
+            command: test:e2e
+            targetMiss: '1'
           - framework: jasmine
             command: test:e2e:jasmine
           - framework: cucumber
@@ -375,6 +426,8 @@ jobs:
         run: corepack npm rebuild esbuild ffmpeg-static
 
       - name: Run Framework Tests
+        env:
+          WDIO_FORCE_TARGET_MISS: ${{ matrix.targetMiss }}
         run: corepack npm run ${{ matrix.command }}
 
       - name: Collect Failure Diagnostics
@@ -386,7 +439,7 @@ jobs:
   advanced:
     name: Advanced recording and artifact behavior (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -410,6 +463,24 @@ jobs:
 
       - name: Run Advanced Recording Tests
         run: corepack npm run ${{ matrix.command }}
+
+      # The suites above record with the default `capture.encoding: 'live'`.
+      - name: Verify Automatic Encoding Keeps Failed Recordings
+        env:
+          WDIO_CAPTURE_ENCODING: auto
+        run: corepack npm run test:e2e:advanced:retention && corepack npm run test:e2e:advanced:failure-burst
+
+      - name: Verify Deferred Encoding Across Session Reloads
+        env:
+          WDIO_CAPTURE_ENCODING: deferred
+        run: corepack npm run test:e2e:advanced:session-reload
+
+      # A tiny promote limit moves every spool to a live encoder mid-recording.
+      - name: Verify Spool Promotion To Live Encoding
+        env:
+          WDIO_CAPTURE_ENCODING: deferred
+          WDIO_SPOOL_PROMOTE_BYTES: '65536'
+        run: corepack npm run test:e2e:advanced:retention
 
       - name: Verify Real Windows Process Tree Termination
         if: matrix.os == 'windows-latest'

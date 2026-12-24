@@ -39,7 +39,7 @@ import {
   PARALLEL_MODE_UNSUPPORTED_REASON,
   usesParallelMode,
 } from './parallel-mode.js'
-import { isChromiumSession } from './protocol.js'
+import { isChromiumSession, readCapabilities } from './protocol.js'
 import { PuppeteerCaptureEngine } from './puppeteer-capture-engine.js'
 import { RecordingController } from './recording-controller.js'
 import {
@@ -47,6 +47,7 @@ import {
   normalizeScenarioOutcome,
   normalizeTestEntity,
   normalizeTestOutcome,
+  type ScenarioResultOptions,
 } from './recording-entity.js'
 import { RecordingMediaCoordinator } from './recording-media-coordinator.js'
 import type { WorkerRecordingCoordinatorPort } from './worker-recording-coordinator.js'
@@ -86,8 +87,11 @@ export class WdioPuppeteerVideoWorkerRuntime
   private readonly _recordingController: RecordingController
   private readonly _contextFollower: ContextFollower
   private readonly _config: unknown
+  private _cucumberOpts: ScenarioResultOptions | undefined
   private _followContexts = false
+  private _removeRefreshHook: (() => void) | undefined
   private _isChromium = false
+  private _persistentDisabledReason: string | undefined
   private _recordingDisabledReason: string | undefined
   // Set by `deleteSession`: the session's commands no longer drive recording
   // until a reload or a new worker session replaces it.
@@ -108,7 +112,23 @@ export class WdioPuppeteerVideoWorkerRuntime
       config === undefined
         ? undefined
         : validateLauncherWorkerConfiguration(config)
-    const resolvedConfiguration = resolveServiceConfiguration(options)
+    const directories = launcherContext?.directories
+    const resolvedConfiguration = resolveServiceConfiguration(
+      directories
+        ? {
+            ...options,
+            outputDir: directories.outputDir,
+            ...(directories.lockDir
+              ? {
+                  concurrency: {
+                    ...options.concurrency,
+                    lockDir: directories.lockDir,
+                  },
+                }
+              : {}),
+          }
+        : options,
+    )
     this._config = config
     this._hasExplicitLogLevel = resolvedConfiguration.hasExplicitLogLevel
     this._logLevel = resolvedConfiguration.logLevel
@@ -118,6 +138,7 @@ export class WdioPuppeteerVideoWorkerRuntime
     this._writeLog = composition.writeLog
     this._captureSession = new CaptureSession()
     let recordingController: RecordingController | undefined
+    let contextFollower: ContextFollower | undefined
     this._captureEngine = new PuppeteerCaptureEngine({
       capture: this._options.capture,
       clock: composition.clock,
@@ -127,8 +148,11 @@ export class WdioPuppeteerVideoWorkerRuntime
       log: (level, message, details) => {
         this._log(level, message, details)
       },
+      onCaptureLost: (event) => {
+        recordingController?.handleCaptureLoss(event)
+      },
       onConnectionFailure: (reason) => {
-        this._disableRecordingForWorker(reason)
+        this._disableRecordingForWorker(reason, false)
       },
       onProtocolChanged: (protocol) => {
         this._manifestRecorder?.updateProtocol(protocol)
@@ -173,6 +197,7 @@ export class WdioPuppeteerVideoWorkerRuntime
       runFfmpeg: composition.runFfmpeg,
     })
     const mediaPipeline = new MediaPipeline({
+      clock: composition.clock,
       failurePolicy: this._options.failurePolicy,
       fileSystem: this._fileSystem,
       log: (level, message, details) => {
@@ -199,11 +224,16 @@ export class WdioPuppeteerVideoWorkerRuntime
       captureSession: this._captureSession,
       ffmpegRuntime: this._ffmpegRuntime,
       getManifestRecorder: () => this._manifestRecorder,
+      isSessionShuttingDown: () =>
+        this._sessionDeleted || this._teardownTask !== undefined,
       log: (level, message, details) => {
         this._log(level, message, details)
       },
       maxSlugLength: resolvedConfiguration.maxSlugLength,
       media: this._mediaCoordinator,
+      onContextClosed: (contextId) => {
+        contextFollower?.forgetClosedContext(contextId)
+      },
       options: this._options,
       recordingSlotScheduler,
       ...(launcherContext
@@ -233,11 +263,13 @@ export class WdioPuppeteerVideoWorkerRuntime
     recordingController = this._recordingController
     this._contextFollower = new ContextFollower({
       getBrowser: () => this._captureSession.browser,
+      isTabClosed: (contextId) => this._captureSession.isTabClosed(contextId),
       log: (level, message, details) => {
         this._log(level, message, details)
       },
       target: this._recordingController,
     })
+    contextFollower = this._contextFollower
     this._recordingCoordinator = composition.createRecordingCoordinator({
       actions: {
         finalizeMedia: (passed, keepArtifacts) =>
@@ -281,6 +313,9 @@ export class WdioPuppeteerVideoWorkerRuntime
 
   private configureSession(config: unknown, cid: string): void {
     validateLauncherWorkerConfiguration(config)
+    this._cucumberOpts = (
+      config as { cucumberOpts?: ScenarioResultOptions } | undefined
+    )?.cucumberOpts
     const manifestContext = readManifestRunContext(config)
     const framework = normalizeManifestFramework(
       (config as { framework?: unknown } | undefined)?.framework,
@@ -290,6 +325,7 @@ export class WdioPuppeteerVideoWorkerRuntime
           context: manifestContext,
           cid,
           framework,
+          processingTiming: this._options.processing.timing,
           failurePolicy: this._options.failurePolicy,
           readDimensions: (filePath) =>
             this._ffmpegRuntime.readMediaDimensions(filePath),
@@ -323,6 +359,7 @@ export class WdioPuppeteerVideoWorkerRuntime
     browser: Browser,
   ): Promise<void> {
     this._captureSession.setBrowser(browser)
+    this._persistentDisabledReason = undefined
     this._recordingDisabledReason = undefined
     this._sessionDeleted = false
     this._recordingCoordinator.beginWorker(specs)
@@ -333,8 +370,8 @@ export class WdioPuppeteerVideoWorkerRuntime
     }
 
     this._recordingController.setSessionId(browser.sessionId)
-    const caps = browser.capabilities
-    this._isChromium = isChromiumSession(caps)
+    const caps = readCapabilities(browser.capabilities)
+    this._isChromium = isChromiumSession(browser.capabilities)
     this._captureEngine.resetConnection()
     const browserVersion = caps.browserVersion
     const browserName = caps.browserName
@@ -364,7 +401,6 @@ export class WdioPuppeteerVideoWorkerRuntime
       this._disableRecordingForWorker(PARALLEL_MODE_UNSUPPORTED_REASON)
       return
     }
-    this._configureContextFollowing(browser)
     this._ffmpegRuntime.resetForSession()
 
     await this._fileSystem.mkdir(this._options.outputDir).catch((error) => {
@@ -377,6 +413,7 @@ export class WdioPuppeteerVideoWorkerRuntime
     if (this._recordingDisabledReason !== undefined) {
       return
     }
+    this._configureContextFollowing(browser)
     // Wait here, outside every test's timeout, for a just-launched browser to
     // render, and look for FFmpeg meanwhile so the first recording finds it
     // ready.
@@ -441,10 +478,16 @@ export class WdioPuppeteerVideoWorkerRuntime
   }
 
   async afterScenario(
-    _world: Frameworks.World,
+    world: Frameworks.World,
     result: Frameworks.PickleResult,
   ): Promise<void> {
-    await this._recordingCoordinator.endEntity(normalizeScenarioOutcome(result))
+    await this._recordingCoordinator.endEntity(
+      normalizeScenarioOutcome(
+        result,
+        world?.result?.status,
+        this._cucumberOpts,
+      ),
+    )
   }
 
   async after(): Promise<void> {
@@ -463,6 +506,7 @@ export class WdioPuppeteerVideoWorkerRuntime
     } catch (error) {
       failure ??= { error }
     } finally {
+      this._configureContextFollowing(undefined)
       this._captureSession.clearBrowser()
       this._isChromium = false
     }
@@ -472,26 +516,42 @@ export class WdioPuppeteerVideoWorkerRuntime
   }
 
   async onReload(oldSessionId: string, newSessionId: string): Promise<void> {
-    await this._teardownRecording('onReload')
+    try {
+      await this._teardownRecording('onReload')
+    } finally {
+      this._rebindReloadedSession(oldSessionId, newSessionId)
+    }
+  }
+
+  private _rebindReloadedSession(
+    oldSessionId: string,
+    newSessionId: string,
+  ): void {
     this._sessionDeleted = false
     this._ffmpegRuntime.resumeAfterTeardown()
     this._captureEngine.resetConnection()
     this._recordingController.setSessionId(newSessionId)
+    // Preserve worker-level restrictions (multiremote, parallel mode,
+    // unavailable outputDir) while clearing any per-session connection failure.
+    this._recordingDisabledReason = this._persistentDisabledReason
     const reloadedBrowser = this._captureSession.browser
     if (reloadedBrowser) {
       // A reloaded session may differ from the old one, for example by being
       // started with different capabilities; check eligibility again.
+      if (reloadedBrowser.isMultiRemote) {
+        this._disableRecordingForWorker(
+          'multiremote sessions are not supported; configure recording for a single-browser WDIO worker',
+        )
+      }
       this._isChromium = isChromiumSession(reloadedBrowser.capabilities)
       if (usesParallelMode(this._config, reloadedBrowser)) {
         this._disableRecordingForWorker(PARALLEL_MODE_UNSUPPORTED_REASON)
       }
-      this._configureContextFollowing(reloadedBrowser)
     }
-    const capabilities = this._captureSession.browser?.capabilities as
-      | WebdriverIO.Capabilities
-      | undefined
-    const browserVersion = capabilities?.browserVersion
-    const browserName = capabilities?.browserName
+    this._configureContextFollowing(reloadedBrowser)
+    const { browserName, browserVersion } = readCapabilities(
+      reloadedBrowser?.capabilities,
+    )
     this._manifestRecorder?.configureSession({
       sessionId: newSessionId,
       ...(typeof browserName === 'string' ? { browserName } : {}),
@@ -585,6 +645,12 @@ export class WdioPuppeteerVideoWorkerRuntime
     if (!this._canRouteCommand()) {
       return
     }
+    if (
+      commandName === 'closeWindow' ||
+      commandName === 'browsingContextClose'
+    ) {
+      await this._recordingController.beginIntentionalClose(commandName, args)
+    }
     if (this._followContexts) {
       await this._contextFollower.beforeCommand(commandName, args)
       return
@@ -598,11 +664,28 @@ export class WdioPuppeteerVideoWorkerRuntime
     result?: unknown,
     error?: unknown,
   ): Promise<void> {
+    if (
+      commandName === 'closeWindow' ||
+      commandName === 'browsingContextClose'
+    ) {
+      this._recordingController.finishIntentionalClose(commandName, args, error)
+    }
     if (!this._canRouteCommand()) {
       return
     }
     if (this._followContexts) {
       await this._contextFollower.afterCommand(commandName, args, result, error)
+      return
+    }
+    // A rejected switch did not select a destination. Closing is different:
+    // beforeCommand stopped capture, so even a failed close needs a restart.
+    if (error !== undefined && error !== null) {
+      if (commandName === 'closeWindow') {
+        await this._recordingController.afterWindowCommand(
+          commandName,
+          'close-failed',
+        )
+      }
       return
     }
     await this._recordingController.afterWindowCommand(commandName)
@@ -623,11 +706,43 @@ export class WdioPuppeteerVideoWorkerRuntime
    * so recording follows the commands' browsing contexts. Classic sessions
    * keep following WDIO's window commands.
    */
-  private _configureContextFollowing(browser: Browser): void {
+  private _configureContextFollowing(browser: Browser | undefined): void {
+    this._removeRefreshHook?.()
+    this._removeRefreshHook = undefined
     this._contextFollower.reset()
-    this._followContexts =
-      browser.isBidi === true &&
-      this._options.recording.windowChanges === 'segment'
+    this._followContexts = false
+    if (
+      browser?.isBidi !== true ||
+      this._options.recording.windowChanges !== 'segment' ||
+      !this._canUseRecordingHooks()
+    ) {
+      return
+    }
+    this._followContexts = true
+    // WDIO binds service hooks to the service, hiding the command receiver.
+    // A plain hook sees the browser for root refresh and the held context for
+    // tab.refresh(). The latter already sends a targeted browsingContextReload.
+    const hooks = browser.options?.beforeCommand
+    if (!Array.isArray(hooks)) {
+      return
+    }
+    const followRoot = () => {
+      if (this._canRouteCommand()) {
+        return this._contextFollower.followCurrentWindow()
+      }
+    }
+    function beforeRefresh(this: unknown, name: string) {
+      if (name === 'refresh' && this === browser) {
+        return followRoot()
+      }
+    }
+    hooks.push(beforeRefresh)
+    this._removeRefreshHook = () => {
+      const index = hooks.indexOf(beforeRefresh)
+      if (index >= 0) {
+        hooks.splice(index, 1)
+      }
+    }
   }
 
   private _log(level: LogLevel, message: string, details?: unknown): void {
@@ -650,7 +765,10 @@ export class WdioPuppeteerVideoWorkerRuntime
     )
   }
 
-  private _disableRecordingForWorker(reason: string): void {
+  private _disableRecordingForWorker(reason: string, persistent = true): void {
+    if (persistent) {
+      this._persistentDisabledReason ??= reason
+    }
     if (this._recordingDisabledReason !== undefined) {
       return
     }

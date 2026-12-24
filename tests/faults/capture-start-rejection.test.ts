@@ -13,6 +13,22 @@ const rejectNextCaptureStart = (url: string): void => {
 // leaves the recording incomplete, even after recording resumes elsewhere.
 describe('Capture fault: a driven tab whose recording cannot start', () => {
   it('should report the gap after recording resumes on another tab', async () => {
+    if (!browser.isBidi) {
+      await browser.url('/color/red')
+      const red = await browser.getWindowHandle()
+      await browser.newWindow(
+        new URL('/color/blue', await browser.getUrl()).href,
+        { type: 'tab' },
+      )
+      const blue = await browser.getWindowHandle()
+      await browser.switchToWindow(red)
+      rejectNextCaptureStart('/color/blue')
+      await browser.switchToWindow(blue)
+      await expect(browser).toHaveUrl(expect.stringContaining('/color/blue'))
+      await browser.switchToWindow(red)
+      await browser.pause(800)
+      return
+    }
     const page = await browser.url('/color/red')
     const tab = heldContext(
       await browser.newWindow(

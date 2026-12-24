@@ -145,13 +145,16 @@ describe('report generation from persisted artifacts', () => {
     const { runner, recorder, reporter, finish } = await startWorker(0)
     for (const title of ['A', 'B']) {
       recorder.configureSession({ sessionId: title, protocol: 'bidi+cdp' })
-      await recorder.beginEntity({ scope: 'spec', specPaths: runner.specs })
+      const entryId = await recorder.beginEntity({
+        scope: 'spec',
+        specPaths: runner.specs,
+      })
       await recorder.completeCurrent({
         decision: 'recorded',
         result: 'unknown',
         paths: [path.join(outputDir, `${title}.webm`)],
       })
-      await recorder.recordResult('failed')
+      await recorder.recordResult('failed', entryId)
       reporter.onTestFail({
         title,
         uid: title,
@@ -233,7 +236,10 @@ describe('report generation from persisted artifacts', () => {
     'excludes hook-only outcomes after reload even with no later recording (report first: %s)',
     async (reportFirst) => {
       const { reporter, recorder, runner, finish } = await startWorker(0)
-      await recorder.beginEntity({ scope: 'spec', specPaths: runner.specs })
+      const entryId = await recorder.beginEntity({
+        scope: 'spec',
+        specPaths: runner.specs,
+      })
       await recorder.completeCurrent({
         decision: 'recorded',
         result: 'unknown',
@@ -246,12 +252,12 @@ describe('report generation from persisted artifacts', () => {
         duration: 10,
       } as TestStats
       if (!reportFirst) {
-        await recorder.recordResult('failed')
+        await recorder.recordResult('failed', entryId)
       }
       reporter.onTestFail(failure)
       reporter.onTestEnd(failure)
       if (reportFirst) {
-        await recorder.recordResult('failed')
+        await recorder.recordResult('failed', entryId)
       }
       reporter.onTestSkip({
         title: 'skip',
@@ -537,10 +543,12 @@ describe('report generation from persisted artifacts', () => {
     const reportPath = path.join(outputDir, 'video-report.html')
     await fs.writeFile(reportPath, 'previous report')
     const denied = Object.assign(new Error('locked'), { code: 'EACCES' })
-    vi.spyOn(fs, 'readFile').mockRejectedValueOnce(denied)
+    const open = vi.spyOn(fs, 'open').mockRejectedValueOnce(denied)
     await expect(
       generateVideoReportForRun({ outputDir, runId, manifest }),
     ).rejects.toBe(denied)
+    // The reader resolves the output root, including Windows short temp paths.
+    expect(open.mock.calls[0]?.[0]).toBe(await fs.realpath(source))
     expect(await fs.readFile(reportPath, 'utf8')).toBe('previous report')
     expect(JSON.parse(await fs.readFile(source, 'utf8'))).toEqual(value)
     const result = await generateVideoReportForRun({

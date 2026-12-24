@@ -3,15 +3,39 @@ import path from 'node:path'
 import { type ClockBoundary, systemClock } from './boundaries.js'
 import { FFMPEG_TERMINATION_HELPER_TIMEOUT_MS } from './constants.js'
 
+// After the abort deadline a dying child or pipe may still emit errors.
+// Keep no reference to the completed recording or its listeners.
+const ignoreLateError = (): void => {}
+
+function removeLateErrorGuard(this: NodeJS.EventEmitter): void {
+  this.off('error', ignoreLateError)
+}
+
+export const guardLateErrors = (emitter: NodeJS.EventEmitter): void => {
+  if ('closed' in emitter && emitter.closed === true) {
+    return
+  }
+  emitter.on('error', ignoreLateError)
+  emitter.once('close', removeLateErrorGuard)
+}
+
 export interface FfmpegProcess {
   pid?: number | undefined
-  stderr?: NodeJS.ReadableStream | null
+  readonly exitCode?: number | null
+  readonly signalCode?: NodeJS.Signals | null
+  stderr?: (NodeJS.ReadableStream & { destroy?: () => void }) | null
+  unref?(): void
   kill(signal?: NodeJS.Signals | number): boolean
   on(
     event: 'close',
     listener: (code: number | null, signal?: NodeJS.Signals | null) => void,
   ): this
   on(event: 'error', listener: (error: Error) => void): this
+  off?(
+    event: 'close',
+    listener: (code: number | null, signal?: NodeJS.Signals | null) => void,
+  ): this
+  off?(event: 'error', listener: (error: Error) => void): this
 }
 
 interface TerminationHelperProcess {
@@ -53,6 +77,10 @@ export const terminateFfmpegProcessTree = async (
   force: boolean,
   dependencies: ProcessSupervisorDependencies = {},
 ): Promise<void> => {
+  // A pipe can remain open after the child exits. Its PID may be reused.
+  if (ffmpegProcess.exitCode != null || ffmpegProcess.signalCode != null) {
+    return
+  }
   const platform = dependencies.platform ?? process.platform
   const signal = force ? 'SIGKILL' : 'SIGTERM'
   const pid = ffmpegProcess.pid
@@ -167,4 +195,40 @@ const killHelperBestEffort = (helper: TerminationHelperProcess): void => {
   } catch {
     // A taskkill helper that already exited needs no further cleanup.
   }
+}
+
+/** Termination is best effort. Only a child close confirms its files are free. */
+export const runBoundedTermination = async (
+  terminate: () => Promise<void>,
+  clock: ClockBoundary,
+): Promise<void> => {
+  await waitForTaskOrTimeout(
+    Promise.resolve().then(terminate),
+    FFMPEG_TERMINATION_HELPER_TIMEOUT_MS,
+    clock,
+  )
+}
+
+export const waitForTaskOrTimeout = async (
+  task: Promise<unknown>,
+  timeoutMs: number,
+  clock: ClockBoundary,
+): Promise<void> => {
+  await new Promise<void>((resolve) => {
+    let settled = false
+    let timeout: NodeJS.Timeout | undefined
+    const settle = (): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      if (timeout) {
+        clock.clearTimeout(timeout)
+      }
+      resolve()
+    }
+    timeout = clock.setTimeout(settle, timeoutMs)
+    timeout.unref?.()
+    void task.then(settle, settle)
+  })
 }

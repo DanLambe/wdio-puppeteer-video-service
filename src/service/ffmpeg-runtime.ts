@@ -73,11 +73,12 @@ export class FfmpegRuntime {
   private readonly getCandidates: typeof getFfmpegCandidates
   private readonly resolveFfmpeg: typeof resolveFfmpeg
   private readonly probeDirectMp4: typeof probeDirectMp4Support
-  private available = false
+  /** Undefined until discovery and all setup for this session finish. */
+  private available: boolean | undefined
   private resolvedPath: string | undefined
   private candidates: string[] = []
   private initializationTask: Promise<boolean> | undefined
-  private initializationCompleted = false
+  private generation = 0
   private warnedAboutMp4AutoFallback = false
   private warnedAboutMissingFfmpeg = false
   private warnedAboutUnavailableMetadata = false
@@ -102,11 +103,12 @@ export class FfmpegRuntime {
 
   resetForSession(): void {
     this.acceptingWork = true
-    this.available = false
+    this.available = undefined
     this.resolvedPath = undefined
     this.candidates = []
     this.initializationTask = undefined
-    this.initializationCompleted = false
+    this.generation += 1
+    this.forceMp4Transcode = false
     this.warnedAboutUnavailableMetadata = false
     this.version = undefined
   }
@@ -119,24 +121,17 @@ export class FfmpegRuntime {
     if (!this.acceptingWork) {
       return false
     }
-    if (this.available) {
-      return true
-    }
-    if (this.initializationCompleted) {
-      return false
+    if (this.available !== undefined) {
+      return this.available
     }
 
-    this.initializationTask ??= this.initialize().finally(() => {
-      this.initializationCompleted = true
-      this.initializationTask = undefined
+    const generation = this.generation
+    this.initializationTask ??= this.initialize(generation).finally(() => {
+      if (generation === this.generation) {
+        this.initializationTask = undefined
+      }
     })
-    const initialized = await this.initializationTask
-    if (!this.acceptingWork) {
-      this.available = false
-      this.initializationCompleted = false
-      return false
-    }
-    return initialized
+    return this.initializationTask
   }
 
   resolvePath(): string {
@@ -163,6 +158,7 @@ export class FfmpegRuntime {
     overrides: Partial<
       Pick<
         RunFfmpegOptions,
+        | 'errorOnly'
         | 'markUnavailable'
         | 'onResult'
         | 'onStderr'
@@ -175,14 +171,17 @@ export class FfmpegRuntime {
     if (!this.acceptingWork) {
       return false
     }
+    const generation = this.generation
     return this.runFfmpegProcess(
       {
         args,
-        available: this.available,
+        available: this.available === true,
         ffmpegPath: this.resolvePath(),
         log: this.log,
         markUnavailable: () => {
-          this.available = false
+          if (generation === this.generation) {
+            this.available = false
+          }
         },
         operation,
         timeoutMs: this.options.processing.ffmpeg.timeoutMs,
@@ -282,10 +281,15 @@ export class FfmpegRuntime {
       return undefined
     }
     if (!acquired) {
-      const timeout = this.options.concurrency.postProcessStartTimeoutMs
+      const { postProcessStartMode, postProcessStartTimeoutMs } =
+        this.options.concurrency
+      const timing =
+        postProcessStartMode === 'fast-fail'
+          ? ` within ${postProcessStartTimeoutMs.toString()}ms`
+          : ''
       this.log(
         'warn',
-        `[WdioPuppeteerVideoService] Unable to start ${operation} within ${timeout.toString()}ms because post-processing capacity is exhausted.`,
+        `[WdioPuppeteerVideoService] Unable to start ${operation}${timing} because post-processing capacity is exhausted.`,
       )
       return undefined
     }
@@ -329,11 +333,19 @@ export class FfmpegRuntime {
         return outcome
       }
       stopWaiting.abort()
-      void acquiring.then(async (granted) => {
-        if (granted) {
-          await slotScheduler.release()
-        }
-      })
+      void acquiring
+        .then(async (granted) => {
+          if (granted) {
+            await slotScheduler.release()
+          }
+        })
+        .catch((error: unknown) => {
+          this.log(
+            'warn',
+            `[WdioPuppeteerVideoService] Failed to release late post-processing capacity for ${operation}:`,
+            error,
+          )
+        })
       if (outcome === 'expired') {
         this.log(
           'warn',
@@ -349,6 +361,8 @@ export class FfmpegRuntime {
 
   async terminateAll(): Promise<void> {
     this.acceptingWork = false
+    this.generation += 1
+    this.initializationTask = undefined
     await this.processRegistry.terminateAll()
   }
 
@@ -384,7 +398,7 @@ export class FfmpegRuntime {
     )
   }
 
-  private async initialize(): Promise<boolean> {
+  private async initialize(generation: number): Promise<boolean> {
     this.candidates = this.getCandidates(
       this.options.processing.ffmpeg.path?.trim(),
       this.process.environment('FFMPEG_PATH')?.trim(),
@@ -392,10 +406,12 @@ export class FfmpegRuntime {
     // One `-version` spawn per candidate tried gives both the path and the
     // version.
     const resolved = await this.resolveFfmpeg(this.candidates)
-    this.resolvedPath = resolved?.path
-    this.available = resolved !== undefined
+    if (generation !== this.generation) {
+      return false
+    }
     if (!resolved) {
       this.warnMissingFfmpeg('Video recording is disabled for this worker.')
+      this.available = false
       return false
     }
 
@@ -403,31 +419,42 @@ export class FfmpegRuntime {
       'info',
       `[WdioPuppeteerVideoService] Using ffmpeg binary: ${resolved.path}`,
     )
-    this.version = resolved.version
     if (resolved.version) {
       await this.onVersion?.(resolved.version)
     }
-    await this.configureMp4RecordingMode(resolved.path)
+    if (generation !== this.generation) {
+      return false
+    }
+    const transcode = await this.configureMp4RecordingMode(
+      resolved.path,
+      generation,
+    )
+    if (generation !== this.generation) {
+      return false
+    }
+    this.resolvedPath = resolved.path
+    this.version = resolved.version
+    this.forceMp4Transcode = transcode
+    this.available = true
     return true
   }
 
   private async configureMp4RecordingMode(
     executablePath: string,
-  ): Promise<void> {
-    this.forceMp4Transcode = false
+    generation: number,
+  ): Promise<boolean> {
     const processing = this.options.processing
     if (processing.format !== 'mp4' || processing.transcode.enabled) {
-      return
+      return false
     }
 
     const mode = processing.mp4Mode
     if (mode === 'transcode') {
-      this.forceMp4Transcode = true
       this.log(
         'info',
         '[WdioPuppeteerVideoService] MP4 strategy is set to transcode mode.',
       )
-      return
+      return true
     }
 
     const supportsDirectMp4 =
@@ -441,12 +468,15 @@ export class FfmpegRuntime {
           },
         }),
       )) ?? false
+    if (generation !== this.generation) {
+      return false
+    }
     if (supportsDirectMp4) {
       this.log(
         'info',
         '[WdioPuppeteerVideoService] Detected ffmpeg support for direct MP4 recording.',
       )
-      return
+      return false
     }
 
     if (mode === 'direct') {
@@ -454,18 +484,18 @@ export class FfmpegRuntime {
         'warn',
         "[WdioPuppeteerVideoService] MP4 strategy is `direct`, but detected ffmpeg may not support Puppeteer direct MP4 mode. Consider using `processing.mp4Mode: 'transcode'` or `processing.mp4Mode: 'auto'`.",
       )
-      return
+      return false
     }
 
-    this.forceMp4Transcode = true
     if (this.warnedAboutMp4AutoFallback) {
-      return
+      return true
     }
     this.warnedAboutMp4AutoFallback = true
     this.log(
       'warn',
       "[WdioPuppeteerVideoService] Direct MP4 compatibility probe failed. Falling back to MP4 transcode mode (`processing.mp4Mode: 'auto'`).",
     )
+    return true
   }
 
   private warnMissingFfmpeg(reason: string): void {

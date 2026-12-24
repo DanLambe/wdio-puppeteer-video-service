@@ -111,6 +111,7 @@ export const createWorkerCompositionRoot = (
   const schedulerDependencies = {
     clock,
     fileSystem,
+    outputRoot: 'plain' as const,
     process: processBoundary,
   }
   const connectPuppeteer =

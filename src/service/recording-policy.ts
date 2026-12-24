@@ -1,7 +1,6 @@
 import path from 'node:path'
 import type {
   ResolvedCaptureOptions,
-  ResolvedProcessingOptions,
   ResolvedRecordingOptions,
 } from '../types.js'
 import { type SlugMetadata, sanitizeFileToken } from '../video-name-utils.js'
@@ -221,19 +220,28 @@ export const createCompletedManifestOptions = (input: {
   readonly keepArtifacts: boolean
   readonly result: CompleteManifestEntryOptions['result']
   readonly paths: readonly string[]
-  readonly processing: ResolvedProcessingOptions
   /** Why processing the kept segments failed; the listed files stay as they are. */
   readonly processingFailure?: string
+  readonly processingOperation?: CompleteManifestEntryOptions['processingOperation']
   readonly tabs?: CompleteManifestEntryOptions['tabs']
 }): CompleteManifestEntryOptions => {
   const tabs = input.tabs ? { tabs: input.tabs } : {}
   if (input.processingFailure !== undefined) {
+    const recorded =
+      !input.captureFailed &&
+      input.keepArtifacts &&
+      input.paths.length > 0 &&
+      (input.processingOperation === 'merge' ||
+        input.processingOperation === 'transcode')
     return {
-      decision: 'failed',
+      decision: recorded ? 'recorded' : 'failed',
       result: input.result,
       paths: [...input.paths],
       reason: input.processingFailure,
       processingOutcome: 'failed',
+      ...(input.processingOperation
+        ? { processingOperation: input.processingOperation }
+        : {}),
       ...tabs,
     }
   }
@@ -260,12 +268,10 @@ export const createCompletedManifestOptions = (input: {
   if (input.deferred) {
     processingOutcome = 'pending'
   } else if (input.keepArtifacts) {
-    processingOutcome = isPostProcessingConfigured(input.processing)
-      ? 'completed'
-      : 'not-required'
+    processingOutcome = input.processingOperation ? 'completed' : 'not-required'
   }
 
-  const processingOperation = resolveProcessingOperation(input.processing)
+  const processingOperation = input.processingOperation
   return {
     decision,
     result: input.result,
@@ -275,22 +281,4 @@ export const createCompletedManifestOptions = (input: {
     ...(processingOperation ? { processingOperation } : {}),
     ...tabs,
   }
-}
-
-export const resolveProcessingOperation = (
-  processing: ResolvedProcessingOptions,
-): CompleteManifestEntryOptions['processingOperation'] | undefined => {
-  if (processing.merge.enabled) {
-    return 'merge'
-  }
-  if (processing.transcode.enabled) {
-    return 'transcode'
-  }
-  return undefined
-}
-
-const isPostProcessingConfigured = (
-  processing: ResolvedProcessingOptions,
-): boolean => {
-  return processing.merge.enabled || processing.transcode.enabled
 }

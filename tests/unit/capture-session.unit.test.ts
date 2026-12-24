@@ -1,5 +1,5 @@
-import type { Browser as PuppeteerBrowser } from 'puppeteer-core'
-import { describe, expect, it } from 'vitest'
+import { EventEmitter, type Browser as PuppeteerBrowser } from 'puppeteer-core'
+import { describe, expect, it, vi } from 'vitest'
 import { CaptureSession } from '../../src/service/capture-session.js'
 import type { ActiveSegment } from '../../src/service/constants.js'
 import type { ScreencastRecorder } from '../../src/service/screencast-recorder.js'
@@ -8,6 +8,92 @@ const createSegment = (recordingPath = 'capture.webm') =>
   ({ recordingPath }) as ActiveSegment
 
 describe('capture session tab provenance', () => {
+  it('keeps an observed close across recordings but forgets it on disconnect', () => {
+    const session = new CaptureSession()
+    const browser = { connected: true } as PuppeteerBrowser
+    let closed = false
+    const page = { isClosed: () => closed }
+    const record = () => {
+      session.attachCapture({
+        page,
+        recorder: {} as ScreencastRecorder,
+        segment: createSegment(),
+        windowHandle: 'tab-b',
+      })
+      session.detachCapture()
+    }
+    session.setConnection(browser, 'bidi+cdp')
+    session.beginRecording('first')
+    record()
+    expect(session.isTabClosed('tab-b')).toBe(false)
+    session.resetRecording()
+    session.beginRecording('second')
+    closed = true
+    expect(session.isTabClosed('tab-b')).toBe(true)
+    closed = false
+    expect(session.isTabClosed('tab-b')).toBe(true)
+    expect(session.isTabClosed('unknown')).toBe(false)
+    session.invalidateConnection()
+    expect(session.isTabClosed('tab-b')).toBe(false)
+    session.setConnection(browser, 'classic+cdp')
+    closed = true
+    record()
+    expect(session.isTabClosed('tab-b')).toBe(false)
+  })
+
+  it('observes each BiDi page once and releases its listener on close or replacement', () => {
+    const session = new CaptureSession()
+    const browser = { connected: true } as PuppeteerBrowser
+    const createPage = () =>
+      Object.assign(new EventEmitter<{ close: undefined }>(), {
+        isClosed: vi.fn(() => false),
+      })
+    const attach = (
+      page: ReturnType<typeof createPage>,
+      windowHandle: string,
+    ) => {
+      session.attachCapture({
+        page,
+        recorder: {} as ScreencastRecorder,
+        segment: createSegment(),
+        windowHandle,
+      })
+      session.detachCapture()
+    }
+    const existing = vi.fn()
+    const first = createPage()
+    first.on('close', existing)
+    session.setConnection(browser, 'bidi+cdp')
+    for (const test of ['one', 'two', 'three']) {
+      session.beginRecording(test)
+      attach(first, 'tab-b')
+      session.resetRecording()
+      expect(first.listenerCount('close')).toBe(2)
+    }
+    session.beginRecording('four')
+    const replacement = createPage()
+    attach(replacement, 'tab-b')
+    expect(first.listenerCount('close')).toBe(1)
+    first.emit('close', undefined)
+    expect(existing).toHaveBeenCalledOnce()
+    expect(session.isTabClosed('tab-b')).toBe(false)
+    replacement.emit('close', undefined)
+    expect(replacement.listenerCount('close')).toBe(0)
+    replacement.isClosed.mockClear()
+    session.setConnection(browser, 'bidi+cdp')
+    expect(session.isTabClosed('tab-b')).toBe(true)
+    expect(replacement.isClosed).not.toHaveBeenCalled()
+
+    const survivor = createPage()
+    attach(survivor, 'tab-a')
+    session.setConnection({ connected: true } as PuppeteerBrowser, 'bidi+cdp')
+    expect(survivor.listenerCount('close')).toBe(0)
+    expect(session.isTabClosed('tab-b')).toBe(false)
+    attach(survivor, 'tab-a')
+    session.clearBrowser()
+    expect(survivor.listenerCount('close')).toBe(0)
+  })
+
   it('numbers tabs by first use and records why each segment started', () => {
     const session = new CaptureSession()
     const attach = (windowHandle: string | undefined, reason?: 'command') => {
@@ -36,10 +122,15 @@ describe('capture session tab provenance', () => {
       [2, { contextId: 'tab-b', ordinal: 2, reason: 'command' }],
       [3, { contextId: 'tab-a', ordinal: 1, reason: 'command' }],
     ])
+    // Segment 4 attached without a window handle: started state is independent
+    // of optional tab metadata so a marker fallback never reuses a part number.
+    expect(session.currentSegmentStarted).toBe(true)
+    session.advanceSegment()
     expect(session.currentSegmentStarted).toBe(false)
 
     session.resetRecording()
     expect(session.segmentTabs.size).toBe(0)
+    expect(session.currentSegmentStarted).toBe(false)
   })
 })
 
@@ -206,5 +297,82 @@ describe('capture session held segments', () => {
     })
     session.resetRecording()
     expect(session.filePaths).toEqual([])
+  })
+
+  it('tracks ordered retained segments and missing parts independently of filenames', () => {
+    const session = new CaptureSession()
+    session.beginRecording('collision')
+
+    session.retainSegment(
+      {
+        part: 3,
+        tab: { contextId: 'tab-a', ordinal: 1, reason: 'command' },
+      },
+      'videos/collision_part3.webm',
+    )
+    session.retainSegment(
+      {
+        part: 2,
+        tab: { contextId: 'tab-b', ordinal: 2, reason: 'command' },
+      },
+      'videos/collision_run2_part2.webm',
+    )
+    session.retainSegment(
+      {
+        part: 1,
+        tab: { contextId: 'tab-a', ordinal: 1, reason: 'start' },
+      },
+      'videos/collision_part1.webm',
+    )
+    session.markSegmentMissing(4)
+
+    expect(session.retainedSegments).toEqual([
+      {
+        part: 1,
+        path: 'videos/collision_part1.webm',
+        tab: { contextId: 'tab-a', ordinal: 1, reason: 'start' },
+      },
+      {
+        part: 2,
+        path: 'videos/collision_run2_part2.webm',
+        tab: { contextId: 'tab-b', ordinal: 2, reason: 'command' },
+      },
+      {
+        part: 3,
+        path: 'videos/collision_part3.webm',
+        tab: { contextId: 'tab-a', ordinal: 1, reason: 'command' },
+      },
+    ])
+    expect(session.missingSegmentParts).toEqual([4])
+
+    session.deleteRecordedPath('videos/collision_run2_part2.webm')
+    expect(session.retainedSegments.map((entry) => entry.part)).toEqual([1, 3])
+
+    session.resetRecording()
+    expect(session.retainedSegments).toEqual([])
+    expect(session.missingSegmentParts).toEqual([])
+  })
+
+  it('removes a superseded path from recordedPaths when re-retaining the same part', () => {
+    const session = new CaptureSession()
+    session.beginRecording('replace')
+
+    session.retainSegment({ part: 1 }, 'videos/replace_part1.webm')
+    session.retainSegment({ part: 1 }, 'videos/replace_run2_part1.webm')
+
+    expect(session.recordedPaths).toEqual(['videos/replace_run2_part1.webm'])
+    expect(session.retainedSegments).toEqual([
+      { part: 1, path: 'videos/replace_run2_part1.webm' },
+    ])
+
+    // If another part shares the superseded path, keep it in recordedPaths.
+    session.retainSegment({ part: 2 }, 'videos/shared.webm')
+    session.retainSegment({ part: 3 }, 'videos/shared.webm')
+    session.retainSegment({ part: 2 }, 'videos/replace_part2.webm')
+    expect(session.recordedPaths).toEqual([
+      'videos/replace_run2_part1.webm',
+      'videos/shared.webm',
+      'videos/replace_part2.webm',
+    ])
   })
 })

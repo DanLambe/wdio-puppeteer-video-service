@@ -111,8 +111,8 @@ describe('FfmpegRuntime', () => {
     'isolates metadata spawn %s failures from later probes, transcodes, and merges',
     async (failureMode) => {
       const harness = createHarness()
-      const failure = Object.assign(new Error('transient spawn denied'), {
-        code: 'EPERM',
+      const failure = Object.assign(new Error('metadata spawn denied'), {
+        code: 'EACCES',
       })
       const spawnProcess = vi.fn<SpawnFfmpegProcess>(() => {
         const child = Object.assign(new EventEmitter(), {
@@ -165,9 +165,9 @@ describe('FfmpegRuntime', () => {
         ),
       ).toBe(false)
 
-      // Essential processing failures retain their existing availability policy.
+      // Only a permanent binary error in an essential operation disables FFmpeg.
       spawnProcess.mockImplementationOnce(() => {
-        throw failure
+        throw Object.assign(new Error('no executable'), { code: 'ENOEXEC' })
       })
       await expect(harness.runtime.run([], 'transcode')).resolves.toBe(false)
       await expect(harness.runtime.ensureReady()).resolves.toBe(false)
@@ -345,6 +345,85 @@ describe('FfmpegRuntime', () => {
     ])
   })
 
+  it('waits for version reporting and the MP4 probe before any caller sees readiness', async () => {
+    const harness = createHarness({ processing: { format: 'mp4' } })
+    const reported = createDeferred<void>()
+    const probed = createDeferred<boolean>()
+    harness.onVersion.mockReturnValueOnce(reported.promise)
+    harness.probeDirectMp4.mockReturnValueOnce(probed.promise)
+    const first = harness.runtime.ensureReady()
+    await vi.waitFor(() => expect(harness.onVersion).toHaveBeenCalledOnce())
+    const ready = vi.fn()
+    const second = harness.runtime.ensureReady().then(ready)
+    reported.resolve()
+    await vi.waitFor(() =>
+      expect(harness.probeDirectMp4).toHaveBeenCalledOnce(),
+    )
+    const third = harness.runtime.ensureReady().then(ready)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(ready).not.toHaveBeenCalled()
+    probed.resolve(false)
+    await Promise.all([first, second, third])
+    expect(ready.mock.calls).toEqual([[true], [true]])
+    expect(harness.runtime.shouldTranscode('mp4')).toBe(true)
+    expect(harness.resolveFfmpeg).toHaveBeenCalledOnce()
+  })
+
+  it.each(['version', 'probe'])(
+    'retries after a %s exception without exposing partial state',
+    async (phase) => {
+      const harness = createHarness({ processing: { format: 'mp4' } })
+      const failing =
+        phase === 'version' ? harness.onVersion : harness.probeDirectMp4
+      failing.mockRejectedValueOnce(new Error('initialization failed'))
+      await expect(harness.runtime.ensureReady()).rejects.toThrow(
+        'initialization failed',
+      )
+      expect(harness.runtime.resolvePath()).toBe('ffmpeg')
+      await expect(harness.runtime.ensureReady()).resolves.toBe(true)
+      expect(harness.resolveFfmpeg).toHaveBeenCalledTimes(2)
+    },
+  )
+
+  it('discards the result of an old MP4 probe after reset', async () => {
+    const harness = createHarness({ processing: { format: 'mp4' } })
+    const oldProbe = createDeferred<boolean>()
+    harness.probeDirectMp4.mockReturnValueOnce(oldProbe.promise)
+    const stale = harness.runtime.ensureReady()
+    await vi.waitFor(() =>
+      expect(harness.probeDirectMp4).toHaveBeenCalledOnce(),
+    )
+    harness.runtime.resetForSession()
+    await expect(harness.runtime.ensureReady()).resolves.toBe(true)
+    oldProbe.resolve(false)
+    await expect(stale).resolves.toBe(false)
+    expect(harness.runtime.shouldTranscode('mp4')).toBe(false)
+  })
+
+  it('prevents an old version callback from starting a probe or clearing a newer initialization', async () => {
+    const harness = createHarness({ processing: { format: 'mp4' } })
+    const oldVersion = createDeferred<void>()
+    const newVersion = createDeferred<void>()
+    harness.onVersion
+      .mockReturnValueOnce(oldVersion.promise)
+      .mockReturnValueOnce(newVersion.promise)
+    const stale = harness.runtime.ensureReady()
+    await vi.waitFor(() => expect(harness.onVersion).toHaveBeenCalledOnce())
+    harness.runtime.resetForSession()
+    const fresh = harness.runtime.ensureReady()
+    oldVersion.resolve()
+    await expect(stale).resolves.toBe(false)
+    expect(harness.probeDirectMp4).not.toHaveBeenCalled()
+    const concurrent = harness.runtime.ensureReady()
+    newVersion.resolve()
+    await expect(Promise.all([fresh, concurrent])).resolves.toEqual([
+      true,
+      true,
+    ])
+    expect(harness.resolveFfmpeg).toHaveBeenCalledTimes(2)
+    expect(harness.probeDirectMp4).toHaveBeenCalledOnce()
+  })
+
   it('retries discovery after teardown interrupts initialization', async () => {
     const harness = createHarness()
     let finishDiscovery:
@@ -498,7 +577,7 @@ describe('FfmpegRuntime', () => {
     const harness = createHarness({
       processing: {
         format: 'mp4',
-        mp4Mode: 'direct',
+        mp4Mode: 'auto',
         transcode: { enabled: true },
       },
     })
@@ -564,7 +643,10 @@ describe('FfmpegRuntime', () => {
 
     const noCapacity = createHarness({
       processing: { format: 'mp4' },
-      concurrency: { postProcessStartTimeoutMs: 456 },
+      concurrency: {
+        postProcessStartMode: 'fast-fail',
+        postProcessStartTimeoutMs: 456,
+      },
     })
     noCapacity.scheduler.acquire.mockResolvedValue(false)
     await noCapacity.runtime.ensureReady()
@@ -573,6 +655,16 @@ describe('FfmpegRuntime', () => {
     expect(noCapacity.log).toHaveBeenCalledWith(
       'warn',
       expect.stringContaining('within 456ms'),
+    )
+  })
+
+  it('does not claim a fast-fail timeout in blocking mode', async () => {
+    const harness = createHarness()
+    harness.scheduler.acquire.mockResolvedValue(false)
+    await harness.runtime.withPostProcessSlot('merge', async () => true)
+    expect(harness.log).toHaveBeenCalledWith(
+      'warn',
+      expect.stringContaining('Unable to start merge because'),
     )
   })
 
@@ -789,6 +881,31 @@ describe('FfmpegRuntime cancellable admission', () => {
     expect(task).not.toHaveBeenCalled()
     // A cancellation is not a capacity problem.
     expect(harness.log).not.toHaveBeenCalled()
+  })
+
+  it('logs a failed release of a late grant without rejecting an unobserved promise', async () => {
+    const harness = createHarness()
+    const grant = pendingGrant(harness)
+    const failure = new Error('release failed')
+    harness.scheduler.release.mockRejectedValueOnce(failure)
+    const controller = new AbortController()
+    const waiting = harness.runtime.withPostProcessSlot(
+      'spool encode',
+      async () => true,
+      {
+        signal: controller.signal,
+        waitMs: 1000,
+      },
+    )
+    controller.abort()
+    await waiting
+    grant.resolve(true)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(harness.log).toHaveBeenCalledWith(
+      'warn',
+      expect.stringContaining('release'),
+      failure,
+    )
   })
 
   it('cancels the slot wait itself when the admission ends', async () => {

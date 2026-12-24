@@ -45,4 +45,24 @@ describe('Video Recording Service E2E Verification - Frames (Classic)', () => {
     await expect($('h1')).toHaveText('Cross-origin Iframe Fixture')
     await pauseForRecording()
   })
+
+  it('should record a tab whose cross-origin iframe is entered after a switch', async () => {
+    await browser.url('/cross-origin-iframe')
+    const originalHandle = await browser.getWindowHandle()
+    await pauseForRecording(700)
+
+    await browser.newWindow(new URL('/static', await browser.getUrl()).href)
+    await pauseForRecording(700)
+    await browser.switchToWindow(originalHandle)
+
+    const frame = await $('#cross-origin-frame').getElement()
+    await browser.switchFrame(frame)
+    await $('#cross-origin-content').click()
+    await expect($('#cross-origin-content')).toHaveText(
+      'Cross-origin fixture content',
+    )
+    await pauseForRecording(700)
+    await browser.switchFrame(null)
+    await expect($('h1')).toHaveText('Cross-origin Iframe Fixture')
+  })
 })

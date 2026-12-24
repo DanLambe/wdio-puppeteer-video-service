@@ -60,10 +60,18 @@ export const normalizeScenarioEntity = (
 ): RecordingEntity => {
   const entityContext = context ?? world
   const title = world?.pickle?.name || 'scenario'
-  const manifestTest = {
+  // WDIO passes the pickle separately from the user's World instance.
+  // Its framework type omits the runtime tags and feature URI.
+  const uri = asRecord(world?.pickle)?.uri
+  const scenario: Partial<Frameworks.Test> & {
+    pickle: Frameworks.World['pickle']
+  } = {
     title,
     fullTitle: title,
-  } as Frameworks.Test
+    pickle: world?.pickle,
+    ...(typeof uri === 'string' && uri.trim() ? { file: uri.trim() } : {}),
+  }
+  const manifestTest = scenario as Frameworks.Test
 
   return createRecordingEntity({
     context: entityContext,
@@ -109,12 +117,30 @@ const resolveTestManifestResult = (
   return passed ? 'passed' : 'failed'
 }
 
+export interface ScenarioResultOptions {
+  readonly strict?: boolean
+  readonly ignoreUndefinedDefinitions?: boolean
+}
+
 export const normalizeScenarioOutcome = (
   result: Frameworks.PickleResult,
+  status?: NonNullable<Frameworks.World['result']>['status'],
+  options?: ScenarioResultOptions,
 ): RecordingEntityOutcome => {
+  // WDIO reports skipped scenarios as passed. Cucumber fails pending steps
+  // by default, even when the worker config omits the strict option.
+  const skipped =
+    status === 'SKIPPED' ||
+    (status === 'PENDING' && options?.strict === false) ||
+    (status === 'UNDEFINED' && options?.ignoreUndefinedDefinitions === true)
+  if (skipped) {
+    return Object.freeze({ manifestResult: 'skipped', passed: false })
+  }
+  const passed =
+    status && status !== 'UNKNOWN' ? status === 'PASSED' : result.passed
   return Object.freeze({
-    manifestResult: result.passed ? ('passed' as const) : ('failed' as const),
-    passed: result.passed,
+    manifestResult: passed ? 'passed' : 'failed',
+    passed,
   })
 }
 

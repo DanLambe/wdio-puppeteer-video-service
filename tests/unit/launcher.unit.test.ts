@@ -13,6 +13,7 @@ import {
   inspectLauncherWorkerContext,
   LAUNCHER_WORKER_CONFIG_KEY,
 } from '../../src/service/launcher-context.js'
+import { LauncherRuntime } from '../../src/service/launcher-runtime.js'
 import {
   aggregateManifestRun,
   assignManifestWorkerContext,
@@ -24,7 +25,11 @@ import {
   MatroskaBlockWriter,
 } from '../../src/service/matroska-writer.js'
 import { recoverOrphanedSpools } from '../../src/service/spool-recovery.js'
-import type { WorkerRecordingCoordinatorPort } from '../../src/service/worker-recording-coordinator.js'
+import {
+  WorkerRecordingCoordinator,
+  type WorkerRecordingCoordinatorPort,
+} from '../../src/service/worker-recording-coordinator.js'
+import { WdioPuppeteerVideoWorkerRuntime } from '../../src/service/worker-runtime.js'
 import WdioPuppeteerVideoService from '../../src/service.js'
 import { spoolName } from '../utils/spool-fixtures.js'
 
@@ -66,14 +71,13 @@ describe('WdioPuppeteerVideoLauncher', () => {
           ? { generateVideoReportForRun: fail }
           : {}),
       }
-      const launcher = new WdioPuppeteerVideoLauncher(
+      const launcher = new LauncherRuntime(
         {
           outputDir,
           concurrency: { lockDir },
           logLevel: 'silent',
           failurePolicy: failurePhase === 'initialization' ? 'warn' : 'error',
         },
-        undefined,
         undefined,
         overrides,
       )
@@ -117,9 +121,8 @@ describe('WdioPuppeteerVideoLauncher', () => {
     const outputDir = await createTempDir()
     const failure = new Error('aggregation failed')
     const writeLog = vi.fn()
-    const launcher = new WdioPuppeteerVideoLauncher(
+    const launcher = new LauncherRuntime(
       { outputDir, failurePolicy: 'error' },
-      undefined,
       undefined,
       {
         aggregateManifestRun: async () => {
@@ -140,6 +143,37 @@ describe('WdioPuppeteerVideoLauncher', () => {
     ).toBe(true)
   })
 
+  it('continues report generation when only journal cleanup fails after publication', async () => {
+    const outputDir = await createTempDir()
+    const writeLog = vi.fn()
+    const report = vi.fn(generateVideoReportForRun)
+    const launcher = new LauncherRuntime({ outputDir }, undefined, {
+      writeLog,
+      generateVideoReportForRun: report,
+      aggregateManifestRun: async (context, code, onCleanupError) => {
+        const cleanup = vi
+          .spyOn(fs, 'rm')
+          .mockRejectedValueOnce(new Error('journal busy'))
+        try {
+          return await aggregateManifestRun(context, code, onCleanupError)
+        } finally {
+          cleanup.mockRestore()
+        }
+      },
+    })
+    await launcher.onPrepare()
+    await launcher.onComplete(1)
+    expect(report).toHaveBeenCalledOnce()
+    expect(report.mock.calls[0]?.[0].manifest).toMatchObject({
+      runs: [{ exitCode: 1 }],
+    })
+    expect(writeLog.mock.calls.map((call) => call[2])).toContainEqual(
+      expect.stringContaining(
+        'Published manifest.json but journal cleanup failed: journal busy',
+      ),
+    )
+  })
+
   describe('orphaned spool recovery', () => {
     const track = { codec: 'png', fps: 25, height: 600, width: 800 } as const
 
@@ -155,9 +189,8 @@ describe('WdioPuppeteerVideoLauncher', () => {
       options: { failurePolicy?: 'error' | 'warn' } = {},
     ) => {
       const writeLog = vi.fn()
-      const launcher = new WdioPuppeteerVideoLauncher(
+      const launcher = new LauncherRuntime(
         { outputDir, ...options },
-        undefined,
         undefined,
         { uuid: () => 'current-run', writeLog, ...overrides },
       )
@@ -500,7 +533,7 @@ describe('WdioPuppeteerVideoLauncher', () => {
       finalizeSpecRecording: vi.fn(async () => {}),
       resetWorkerState: vi.fn(),
     }
-    const worker = new WdioPuppeteerVideoService(
+    const worker = new WdioPuppeteerVideoWorkerRuntime(
       { outputDir, recording: { attempts: 'all', retain: 'retries' } },
       capabilities,
       retryWorkerArgs,
@@ -765,15 +798,192 @@ describe('reporter fragments after the report', () => {
     overrides: LauncherCompositionOverrides = {},
   ) => {
     const writeLog = vi.fn()
-    const launcher = new WdioPuppeteerVideoLauncher(
+    const launcher = new LauncherRuntime(
       { outputDir, logLevel: 'warn' },
-      undefined,
       undefined,
       { uuid: () => 'current-run', writeLog, ...overrides },
     )
     await launcher.onPrepare()
     return { launcher, writeLog }
   }
+
+  it.each(['EISDIR', 'UNKNOWN'])(
+    'publishes on a plain volume without realpath support (%s)',
+    async (code) => {
+      const outputDir = await fs.realpath(await createTempDir())
+      const launcher = new LauncherRuntime({
+        outputDir,
+        failurePolicy: 'error',
+      })
+      const realpath = vi
+        .spyOn(fs, 'realpath')
+        .mockRejectedValue(Object.assign(new Error(code), { code }))
+      try {
+        await launcher.onPrepare()
+        const args = {}
+        launcher.onWorkerStart(
+          '0-0',
+          { browserName: 'chrome' },
+          ['spec.ts'],
+          args,
+        )
+        const context = readManifestRunContext(args)
+        expect(context?.outputDir).toBe(outputDir)
+        await writeReporterFragment(
+          outputDir,
+          fragmentFor(context?.runId ?? 'missing'),
+        )
+        await launcher.onComplete()
+        expect(await fs.readdir(outputDir)).toEqual([
+          'manifest.json',
+          'video-report.html',
+        ])
+      } finally {
+        realpath.mockRestore()
+      }
+    },
+  )
+
+  it('keeps the physical output when a separate lock directory fails to resolve', async () => {
+    const base = await createTempDir()
+    const outputDir = path.join(base, 'alias')
+    const target = await createTempDir()
+    const physical = await fs.realpath(target)
+    const lockDir = path.join(base, 'locks')
+    await fs.symlink(target, outputDir, 'junction')
+    const options = { outputDir, concurrency: { lockDir } }
+    const writeLog = vi.fn()
+    const cleanupGlobalSlotRunDirectory = vi.fn(async () => {})
+    const launcher = new LauncherRuntime(
+      { ...options, failurePolicy: 'warn' },
+      undefined,
+      {
+        uuid: () => 'warn-run',
+        writeLog,
+        cleanupGlobalSlotRunDirectory,
+      },
+    )
+    const original = fs.realpath
+    const realpath = vi
+      .spyOn(fs, 'realpath')
+      .mockImplementation(async (file) => {
+        if (file === lockDir) {
+          throw Object.assign(new Error('lock resolution failed'), {
+            code: 'ENOTDIR',
+          })
+        }
+        return original(file)
+      })
+    try {
+      await launcher.onPrepare()
+      const args = {}
+      launcher.onWorkerStart(
+        '0-0',
+        { browserName: 'chrome' },
+        ['spec.ts'],
+        args,
+      )
+      expect(inspectLauncherWorkerContext(args)).toMatchObject({
+        context: { directories: { outputDir: physical } },
+      })
+      expect(readManifestRunContext(args)?.outputDir).toBe(physical)
+      expect(
+        writeLog.mock.calls.some(
+          ([, level, message]) =>
+            level === 'warn' &&
+            String(message).includes('lock resolution failed'),
+        ),
+      ).toBe(true)
+      const spool = path.join(target, '.wdio-video-spool', 'warn-run')
+      await fs.mkdir(spool, { recursive: true })
+      await launcher.onComplete()
+      expect(cleanupGlobalSlotRunDirectory).not.toHaveBeenCalled()
+      expect(await fs.readdir(target)).toEqual(['manifest.json'])
+      const strict = new LauncherRuntime({
+        ...options,
+        failurePolicy: 'error',
+        logLevel: 'silent',
+      })
+      await expect(strict.onPrepare()).rejects.toThrow('lock resolution failed')
+    } finally {
+      realpath.mockRestore()
+    }
+  })
+
+  it('clears pinned directories after completion and failed preparation', async () => {
+    const outputDir = await createTempDir()
+    const launcher = new LauncherRuntime({
+      outputDir,
+      failurePolicy: 'error',
+      logLevel: 'silent',
+    })
+    await launcher.onPrepare()
+    await launcher.onComplete()
+    expect(Reflect.get(launcher, '_directories')).toBeUndefined()
+    await fs.writeFile(path.join(outputDir, '.wdio-video-manifest'), 'blocked')
+    await expect(launcher.onPrepare()).rejects.toThrow()
+    expect(Reflect.get(launcher, '_directories')).toBeUndefined()
+    expect(() => launcher.onWorkerStart('0-0', {}, [], {})).toThrow(
+      'launcher context is missing',
+    )
+  })
+
+  it('pins a linked output and external slot base for the whole run', async () => {
+    const base = await createTempDir()
+    const outputDir = path.join(base, 'videos')
+    const lockDir = path.join(base, 'locks')
+    const target = await createTempDir()
+    const slots = await createTempDir()
+    await fs.symlink(target, outputDir, 'junction')
+    await fs.symlink(slots, lockDir, 'junction')
+    const launcher = new LauncherRuntime(
+      { outputDir, concurrency: { lockDir }, failurePolicy: 'error' },
+      undefined,
+      { uuid: () => 'current-run' },
+    )
+    await launcher.onPrepare()
+    const args = {}
+    launcher.onWorkerStart('0-0', { browserName: 'chrome' }, ['spec.ts'], args)
+    expect(readManifestRunContext(args)?.outputDir).toBe(
+      await fs.realpath(target),
+    )
+    const physicalOutput = await fs.realpath(target)
+    const physicalSlots = await fs.realpath(slots)
+    const createRecordingCoordinator = vi.fn(
+      (input: ConstructorParameters<typeof WorkerRecordingCoordinator>[0]) =>
+        new WorkerRecordingCoordinator(input),
+    )
+    new WdioPuppeteerVideoWorkerRuntime(
+      { outputDir, concurrency: { lockDir } },
+      undefined,
+      args,
+      { createRecordingCoordinator },
+    )
+    expect(createRecordingCoordinator.mock.calls[0]?.[0].options).toMatchObject(
+      {
+        outputDir: physicalOutput,
+        concurrency: { lockDir: physicalSlots },
+      },
+    )
+    await writeReporterFragment(outputDir, fragmentFor('current-run'))
+    await fs.mkdir(path.join(slots, 'current-run'))
+    const spool = path.join(target, '.wdio-video-spool', 'current-run')
+    await fs.mkdir(spool, { recursive: true })
+    // A later retarget must never redirect publication or recursive cleanup.
+    const peer = await createTempDir()
+    await fs.mkdir(path.join(peer, 'current-run'))
+    for (const link of [outputDir, lockDir]) {
+      await fs.unlink(link)
+      await fs.symlink(peer, link, 'junction')
+    }
+    await launcher.onComplete()
+    expect(await fs.readdir(target)).toEqual([
+      'manifest.json',
+      'video-report.html',
+    ])
+    expect(await fs.readdir(slots)).toEqual([])
+    expect(await fs.readdir(peer)).toEqual(['current-run'])
+  })
 
   it("removes the run's fragments once its report is written", async () => {
     const outputDir = await createTempDir()

@@ -20,15 +20,18 @@ import type { OutputFormat } from './constants.js'
 import type { ContextFollowerTarget, FollowReason } from './context-follower.js'
 import type { DeferredEncoder, UnencodedSpool } from './deferred-encode.js'
 import type { FfmpegRuntime } from './ffmpeg-runtime.js'
+import { checkRecordingDirectory } from './global-slot-directory.js'
 import { runInternal } from './internal-operation.js'
 import type { ServiceLogger } from './logging.js'
 import type { ManifestWorkerRecorder } from './manifest-runtime.js'
 import * as artifactPaths from './paths.js'
 import type {
+  CaptureLossEvent,
   CaptureSegmentOutput,
   CaptureStopResult,
   CaptureTarget,
   CaptureWindowOperations,
+  ClassicCloseReason,
   PuppeteerCaptureEngine,
 } from './puppeteer-capture-engine.js'
 import { RecordingLifecycle } from './recording-lifecycle.js'
@@ -49,6 +52,14 @@ import type { RecordingMediaFinalization } from './worker-recording-coordinator.
 // reset. Switching to another tab and back does not.
 const MAX_TAB_START_ATTEMPTS = 2
 
+interface CloseIntent {
+  readonly captureGeneration: number
+  readonly commandName: 'browsingContextClose' | 'closeWindow'
+  readonly contextId: string
+  readonly recordingGeneration: number
+  completed: boolean
+}
+
 type CaptureEnginePort = Pick<
   PuppeteerCaptureEngine,
   | 'afterWindowCommand'
@@ -59,7 +70,16 @@ type CaptureEnginePort = Pick<
   | 'resetRecording'
   | 'startCapture'
   | 'stopCapture'
->
+> &
+  Partial<
+    Pick<
+      PuppeteerCaptureEngine,
+      | 'currentCaptureGeneration'
+      | 'listOpenWindowHandles'
+      | 'resetConnection'
+      | 'waitForDetachConfirmation'
+    >
+  >
 
 type FfmpegRuntimePort = Pick<
   FfmpegRuntime,
@@ -88,9 +108,13 @@ export interface RecordingControllerOptions {
   readonly captureSession: CaptureSession
   readonly ffmpegRuntime: FfmpegRuntimePort
   readonly getManifestRecorder: () => ManifestWorkerRecorder | undefined
+  /** Whether the session is being deleted, reloaded, or torn down. */
+  readonly isSessionShuttingDown?: () => boolean
   readonly log: ServiceLogger
   readonly maxSlugLength: number
   readonly media: RecordingMediaCoordinator
+  /** Called when an unexpectedly closed tab is evicted from capture state. */
+  readonly onContextClosed?: (contextId: string) => void
   readonly options: ResolvedWdioPuppeteerVideoServiceOptions
   readonly recordingSlotScheduler: RecordingSlotPort
   /** Without it, every segment is encoded live. */
@@ -101,19 +125,27 @@ export interface RecordingControllerOptions {
 export class RecordingController implements ContextFollowerTarget {
   private readonly captureEngine: CaptureEnginePort
   private readonly captureSession: CaptureSession
+  private captureDisconnected = false
   private captureFailure: string | undefined
+  private readonly closeIntents: CloseIntent[] = []
   private closingContextId: string | undefined
   private readonly failedStarts = new Map<string, number>()
   // A tab a switch selected but could not record. It becomes a capture gap
   // unless the browser rejects that switch, which leaves the test where it was.
   private unconfirmedGap: string | undefined
+  // An unexpected tab close whose recovery awaits the test switching to a
+  // surviving tab (for example, Classic self-close before `switchToWindow`).
+  private unresumedTabClose: string | undefined
   private readonly ffmpegRuntime: FfmpegRuntimePort
   private readonly getManifestRecorder: () => ManifestWorkerRecorder | undefined
+  private readonly isSessionShuttingDown: (() => boolean) | undefined
   private readonly lifecycle = new RecordingLifecycle()
   private readonly log: ServiceLogger
   private readonly maxSlugLength: number
   private readonly media: RecordingMediaCoordinator
+  private readonly onContextClosed: ((contextId: string) => void) | undefined
   private readonly options: ResolvedWdioPuppeteerVideoServiceOptions
+  private recordingGeneration = 0
   private recordingRetryCount = 0
   private recordingTask: Promise<void> = Promise.resolve()
   private readonly recordingSlotScheduler: RecordingSlotPort
@@ -129,9 +161,11 @@ export class RecordingController implements ContextFollowerTarget {
     this.captureSession = options.captureSession
     this.ffmpegRuntime = options.ffmpegRuntime
     this.getManifestRecorder = options.getManifestRecorder
+    this.isSessionShuttingDown = options.isSessionShuttingDown
     this.log = options.log
     this.maxSlugLength = options.maxSlugLength
     this.media = options.media
+    this.onContextClosed = options.onContextClosed
     this.options = options.options
     this.recordingSlotScheduler = options.recordingSlotScheduler
     this.spoolStorage = options.spoolStorage
@@ -155,22 +189,28 @@ export class RecordingController implements ContextFollowerTarget {
   }
 
   async beforeWindowCommand(commandName: string): Promise<void> {
-    if (!this.shouldSegmentWindowChanges()) {
+    if (!this.shouldSegmentWindowChanges() || this.captureDisconnected) {
       return
     }
+    const generation = this.recordingGeneration
     await this.captureEngine.beforeWindowCommand(
       commandName,
-      this.captureWindowOperations(),
+      this.captureWindowOperations(generation),
     )
   }
 
-  async afterWindowCommand(commandName: string): Promise<void> {
-    if (!this.shouldSegmentWindowChanges()) {
+  async afterWindowCommand(
+    commandName: string,
+    closeReason?: ClassicCloseReason,
+  ): Promise<void> {
+    if (!this.shouldSegmentWindowChanges() || this.captureDisconnected) {
       return
     }
+    const generation = this.recordingGeneration
     await this.captureEngine.afterWindowCommand(
       commandName,
-      this.captureWindowOperations(),
+      this.captureWindowOperations(generation),
+      closeReason,
     )
   }
 
@@ -193,10 +233,14 @@ export class RecordingController implements ContextFollowerTarget {
 
   /** Moves recording to the tab a WebDriver BiDi test is now driving. */
   async followContext(contextId: string, reason: FollowReason): Promise<void> {
-    if (!this.shouldSegmentWindowChanges()) {
+    if (!this.shouldSegmentWindowChanges() || this.captureDisconnected) {
       return
     }
+    const generation = this.recordingGeneration
     await this.runSerialized(async () => {
+      if (!this.isSegmentingGeneration(generation)) {
+        return
+      }
       const selected = this.captureSession.currentWindowHandle
       if (reason === 'switch-failed' && this.unconfirmedGap === selected) {
         this.unconfirmedGap = undefined
@@ -229,10 +273,14 @@ export class RecordingController implements ContextFollowerTarget {
 
   /** Ends the recorded tab's segment before the test closes that tab. */
   async stopClosingContext(contextId: string): Promise<void> {
-    if (!this.shouldSegmentWindowChanges()) {
+    if (!this.shouldSegmentWindowChanges() || this.captureDisconnected) {
       return
     }
+    const generation = this.recordingGeneration
     await this.runSerialized(async () => {
+      if (!this.isSegmentingGeneration(generation)) {
+        return
+      }
       this.confirmGap()
       if (this.captureSession.currentWindowHandle !== contextId) {
         return
@@ -244,10 +292,14 @@ export class RecordingController implements ContextFollowerTarget {
 
   /** The browser refused to close the recorded tab; record it again. */
   async recoverFailedClose(contextId: string): Promise<void> {
-    if (!this.shouldSegmentWindowChanges()) {
+    if (!this.shouldSegmentWindowChanges() || this.captureDisconnected) {
       return
     }
+    const generation = this.recordingGeneration
     await this.runSerialized(async () => {
+      if (!this.isSegmentingGeneration(generation)) {
+        return
+      }
       if (
         this.closingContextId !== contextId ||
         this.captureSession.currentWindowHandle !== contextId
@@ -261,10 +313,14 @@ export class RecordingController implements ContextFollowerTarget {
 
   /** Continues on WDIO's current tab once the recorded one has closed. */
   async resumeAfterClose(): Promise<void> {
-    if (!this.shouldSegmentWindowChanges()) {
+    if (!this.shouldSegmentWindowChanges() || this.captureDisconnected) {
       return
     }
+    const generation = this.recordingGeneration
     await this.runSerialized(async () => {
+      if (!this.isSegmentingGeneration(generation)) {
+        return
+      }
       this.confirmGap()
       const recorded = this.captureSession.currentWindowHandle
       const closed =
@@ -285,6 +341,317 @@ export class RecordingController implements ContextFollowerTarget {
       }
       await this.recordTab(next, 'tab-closed')
     })
+  }
+
+  /**
+   * Records an explicit user-initiated close command bound to the targeted
+   * window, recording generation, and capture generation.
+   */
+  async beginIntentionalClose(
+    commandName: 'browsingContextClose' | 'closeWindow',
+    args: readonly unknown[],
+  ): Promise<void> {
+    if (!this.captureSession.hasCapture) {
+      return
+    }
+    const recordingGeneration = this.recordingGeneration
+    const captureGeneration = this.captureEngine.currentCaptureGeneration ?? 0
+    if (commandName === 'browsingContextClose') {
+      const contextId = readCloseContextArg(args)
+      if (!contextId) {
+        return
+      }
+      // A held `tab.closeWindow()` runs `closeWindow` before delegating to
+      // `browsingContextClose({ context })`. Replace any pending outer
+      // `closeWindow` intent so closing another tab cannot mask loss here.
+      for (let index = this.closeIntents.length - 1; index >= 0; index -= 1) {
+        const intent = this.closeIntents[index]
+        if (
+          intent &&
+          !intent.completed &&
+          intent.commandName === 'closeWindow' &&
+          intent.recordingGeneration === recordingGeneration &&
+          intent.captureGeneration === captureGeneration
+        ) {
+          this.closeIntents.splice(index, 1)
+        }
+      }
+      this.closeIntents.push({
+        captureGeneration,
+        commandName,
+        contextId,
+        recordingGeneration,
+        completed: false,
+      })
+      return
+    }
+
+    const current = await runInternal(() =>
+      this.captureEngine.currentWindowHandle(),
+    )
+    if (
+      recordingGeneration !== this.recordingGeneration ||
+      (this.captureEngine.currentCaptureGeneration ?? 0) !==
+        captureGeneration ||
+      !this.captureSession.hasCapture
+    ) {
+      return
+    }
+    if (current && current === this.captureSession.currentWindowHandle) {
+      this.closeIntents.push({
+        captureGeneration,
+        commandName,
+        contextId: current,
+        recordingGeneration,
+        completed: false,
+      })
+    }
+  }
+
+  /**
+   * Retires a rejected close intent or marks a succeeded one completed so late
+   * queued loss events for that exact capture generation remain attributed.
+   */
+  finishIntentionalClose(
+    commandName: 'browsingContextClose' | 'closeWindow',
+    args: readonly unknown[],
+    error: unknown,
+  ): void {
+    const targetContextId =
+      commandName === 'browsingContextClose'
+        ? readCloseContextArg(args)
+        : undefined
+    for (let index = this.closeIntents.length - 1; index >= 0; index -= 1) {
+      const intent = this.closeIntents[index]
+      if (
+        !intent ||
+        intent.completed ||
+        intent.commandName !== commandName ||
+        (targetContextId !== undefined && intent.contextId !== targetContextId)
+      ) {
+        continue
+      }
+      if (error !== undefined) {
+        this.closeIntents.splice(index, 1)
+      } else {
+        intent.completed = true
+      }
+      return
+    }
+  }
+
+  private hasMatchingCloseIntent(
+    recordingGeneration: number,
+    captureGeneration: number,
+    contextId: string | undefined,
+  ): boolean {
+    if (!contextId) {
+      return false
+    }
+    return this.closeIntents.some(
+      (intent) =>
+        intent.recordingGeneration === recordingGeneration &&
+        intent.captureGeneration === captureGeneration &&
+        intent.contextId === contextId,
+    )
+  }
+
+  /**
+   * Serializes one recovery transition per capture generation when the
+   * attached page closes, its CDP session detaches, or Puppeteer disconnects.
+   */
+  handleCaptureLoss(event: CaptureLossEvent): void {
+    if (!this.captureSession.currentTestSlug) {
+      return
+    }
+    const recordingGeneration = this.recordingGeneration
+    void this.runSerialized(async () => {
+      await this.processCaptureLoss(event, recordingGeneration)
+    }).catch(() => undefined)
+  }
+
+  private async processCaptureLoss(
+    event: CaptureLossEvent,
+    recordingGeneration: number,
+  ): Promise<void> {
+    if (!this.isActiveCaptureGeneration(event, recordingGeneration)) {
+      return
+    }
+    const recorded = event.contextId ?? this.captureSession.currentWindowHandle
+    if (this.isSessionShuttingDown?.()) {
+      if (event.isBrowserDisconnected()) {
+        this.captureEngine.resetConnection?.({ preserveProtocol: true })
+      }
+      return
+    }
+    if (recorded !== undefined && this.closingContextId === recorded) {
+      return
+    }
+    if (event.isBrowserDisconnected()) {
+      this.captureEngine.resetConnection?.({ preserveProtocol: true })
+      await this.failLostCapture(
+        'Puppeteer browser connection disconnected while recording.',
+      )
+      return
+    }
+
+    let handles = await this.captureEngine.listOpenWindowHandles?.()
+    if (!this.isActiveCaptureGeneration(event, recordingGeneration)) {
+      return
+    }
+    if (this.isSessionShuttingDown?.()) {
+      if (event.isBrowserDisconnected()) {
+        this.captureEngine.resetConnection?.({ preserveProtocol: true })
+      }
+      return
+    }
+    if (event.isBrowserDisconnected()) {
+      this.captureEngine.resetConnection?.({ preserveProtocol: true })
+      await this.failLostCapture(
+        'Puppeteer browser connection disconnected while recording.',
+      )
+      return
+    }
+
+    let pageClosed =
+      event.isPageClosed() ||
+      (recorded !== undefined &&
+        handles !== undefined &&
+        !handles.includes(recorded))
+    if (
+      !pageClosed &&
+      event.isSessionDetached() &&
+      recorded !== undefined &&
+      handles?.includes(recorded) &&
+      this.captureEngine.waitForDetachConfirmation
+    ) {
+      // A self-closing target can emit CDP detach before WDIO removes its
+      // handle or Puppeteer emits page `close`; recheck once after settling.
+      await this.captureEngine.waitForDetachConfirmation()
+      if (!this.isActiveCaptureGeneration(event, recordingGeneration)) {
+        return
+      }
+      if (this.isSessionShuttingDown?.()) {
+        if (event.isBrowserDisconnected()) {
+          this.captureEngine.resetConnection?.({ preserveProtocol: true })
+        }
+        return
+      }
+      if (event.isBrowserDisconnected()) {
+        this.captureEngine.resetConnection?.({ preserveProtocol: true })
+        await this.failLostCapture(
+          'Puppeteer browser connection disconnected while recording.',
+        )
+        return
+      }
+      handles = await this.captureEngine.listOpenWindowHandles?.()
+      if (!this.isActiveCaptureGeneration(event, recordingGeneration)) {
+        return
+      }
+      pageClosed =
+        event.isPageClosed() ||
+        (handles !== undefined && !handles.includes(recorded))
+    }
+    if (!pageClosed) {
+      await this.failLostCapture(
+        'CDP session detached unexpectedly while recording.',
+      )
+      return
+    }
+
+    if (recorded) {
+      this.onContextClosed?.(recorded)
+    }
+    const intentionalClose = this.hasMatchingCloseIntent(
+      recordingGeneration,
+      event.captureGeneration,
+      recorded,
+    )
+    await this.stopRecording()
+    this.closingContextId = undefined
+    this.captureSession.setWindowHandle(undefined)
+
+    if (!this.shouldSegmentWindowChanges()) {
+      if (!intentionalClose) {
+        this.reportCaptureFailure(
+          'Recorded tab closed unexpectedly while window-change segmentation is disabled; the recording is incomplete.',
+        )
+      }
+      return
+    }
+
+    const survivor = await this.resolveVerifiedSurvivor(recorded)
+    if (survivor.kind === 'resume') {
+      await this.recordTab(survivor.contextId, 'tab-closed')
+      return
+    }
+    if (intentionalClose) {
+      return
+    }
+    if (survivor.kind === 'wait') {
+      this.unresumedTabClose =
+        'Recorded tab closed unexpectedly and capture did not resume on a surviving tab; the recording is incomplete.'
+      return
+    }
+    this.reportCaptureFailure(
+      'Recorded tab closed unexpectedly and no surviving tab is available to resume; the recording is incomplete.',
+    )
+  }
+
+  private isActiveCaptureGeneration(
+    event: CaptureLossEvent,
+    recordingGeneration: number,
+  ): boolean {
+    if (
+      recordingGeneration !== this.recordingGeneration ||
+      !this.captureSession.hasCapture
+    ) {
+      return false
+    }
+    const currentGeneration = this.captureEngine.currentCaptureGeneration
+    return (
+      currentGeneration === undefined ||
+      event.captureGeneration === currentGeneration
+    )
+  }
+
+  private async failLostCapture(reason: string): Promise<void> {
+    this.captureDisconnected = true
+    this.captureSession.recorder?.markIncomplete?.(reason)
+    await this.stopRecording()
+    if (!this.captureFailure) {
+      this.reportCaptureFailure(reason)
+    }
+  }
+
+  private async resolveVerifiedSurvivor(
+    closedContextId: string | undefined,
+  ): Promise<
+    | { readonly kind: 'resume'; readonly contextId: string }
+    | { readonly kind: 'wait' }
+    | { readonly kind: 'none' }
+  > {
+    const handles = await this.captureEngine.listOpenWindowHandles?.()
+    if (!handles || handles.length === 0) {
+      return { kind: 'none' }
+    }
+    const surviving = closedContextId
+      ? handles.filter((handle) => handle !== closedContextId)
+      : [...handles]
+    if (surviving.length === 0) {
+      return { kind: 'none' }
+    }
+    const current = await this.captureEngine.currentWindowHandle()
+    if (current && surviving.includes(current)) {
+      return { kind: 'resume', contextId: current }
+    }
+    if (this.captureSession.browser?.isBidi && surviving.length === 1) {
+      const soleSurvivor = surviving[0]
+      if (soleSurvivor) {
+        return { kind: 'resume', contextId: soleSurvivor }
+      }
+    }
+    return { kind: 'wait' }
   }
 
   /** Starts a segment on a tab; failed starts are retried a bounded number of times. */
@@ -350,6 +717,14 @@ export class RecordingController implements ContextFollowerTarget {
     }
   }
 
+  /** An unexpected tab close whose recovery never resumed before finalization. */
+  private confirmUnresumedTabClose(): void {
+    if (this.unresumedTabClose) {
+      this.reportCaptureFailure(this.unresumedTabClose)
+      this.unresumedTabClose = undefined
+    }
+  }
+
   private reportTabGap(contextId: string): void {
     this.reportCaptureFailure(
       `Recording could not start on the tab the test is driving (${contextId}); the recording is incomplete.`,
@@ -378,9 +753,14 @@ export class RecordingController implements ContextFollowerTarget {
     this.captureSession.beginRecording(
       reserveUniqueSlug(baseSlug, this.maxSlugLength, this.slugUsageCount),
     )
+    this.recordingGeneration += 1
+    this.captureDisconnected = false
+    this.captureFailure = undefined
+    this.closeIntents.length = 0
     this.closingContextId = undefined
     this.failedStarts.clear()
     this.unconfirmedGap = undefined
+    this.unresumedTabClose = undefined
     this.recordingRetryCount = retryCount
     this.spoolBudget = this.createSpoolBudget()
     return this.startRecording()
@@ -396,9 +776,11 @@ export class RecordingController implements ContextFollowerTarget {
 
     const deferredTaskCount = this.media.pendingTaskCount
     let tabs: ReadonlyMap<number, SegmentTab> | undefined
-    let processingFailure: { readonly error: unknown } | undefined
+    let processingFailure: RecordingMediaFinalization['processingFailure']
+    let processingOperation: RecordingMediaFinalization['processingOperation']
     let kept: readonly HeldSegment[] = []
     this.confirmGap()
+    this.confirmUnresumedTabClose()
     await this.lifecycle.finalize({
       stopRecording: async () => {
         await this.stopRecording({ keepArtifacts })
@@ -411,7 +793,9 @@ export class RecordingController implements ContextFollowerTarget {
           // and the merge follow under their usual rules.
           await this.encodeHeldSpools()
           kept = this.captureSession.heldSegments
-          processingFailure = await this.finalizeHeldSegmentsReportingFailure()
+          const processed = await this.finalizeHeldSegments()
+          processingFailure = processed.processingFailure
+          processingOperation = processed.processingOperation
         }
         if (processingFailure) {
           // The files kept so far are reported as they are: never merged, and
@@ -428,6 +812,8 @@ export class RecordingController implements ContextFollowerTarget {
         if (!keepArtifacts) {
           await this.discardHeldSpools()
           await this.media.deleteRecordedSegments()
+        } else {
+          this.checkMissingFinalizedParts()
         }
         if (this.captureFailure) {
           // An incomplete recording is never merged. Its unclean bytes are
@@ -438,24 +824,44 @@ export class RecordingController implements ContextFollowerTarget {
         if (!keepArtifacts || !this.options.processing.merge.enabled) {
           return
         }
-        if (this.media.shouldDefer) {
-          this.media.queueDeferredMerge()
-          return
+        try {
+          const mergeOutcome = this.media.shouldDefer
+            ? this.media.queueDeferredMerge()
+            : await this.media.mergeCurrentSegments()
+          if (
+            mergeOutcome?.kind === 'completed' ||
+            mergeOutcome?.kind === 'queued'
+          ) {
+            processingOperation = 'merge'
+          }
+          if (mergeOutcome?.kind === 'failed') {
+            processingFailure = {
+              error: new Error(mergeOutcome.reason),
+              operation: 'merge',
+              warnOnly: true,
+            }
+          }
+        } catch (error) {
+          processingFailure = {
+            error,
+            operation: 'merge',
+          }
         }
-        await this.media.mergeCurrentSegments()
       },
     })
 
     let paths = this.captureSession.recordedPaths
     if (processingFailure) {
-      // Finalized parts and the held parts after the failure, while their tab
-      // history is still known.
-      paths = await this.media.findExisting(this.captureSession.filePaths)
+      const evidence = await this.inspectFailedProcessing(kept)
+      paths = evidence.paths
+      if (evidence.incomplete) {
+        processingFailure = { ...processingFailure, incomplete: true }
+      }
       tabs = this.readRetainedSegmentTabs(paths)
     }
     return {
       ...(this.captureFailure ? { captureFailure: this.captureFailure } : {}),
-      deferred: this.media.pendingTaskCount > deferredTaskCount,
+      ...this.processingStatus(deferredTaskCount, processingOperation),
       paths,
       ...(processingFailure ? { processingFailure } : {}),
       ...(tabs?.size ? { tabs } : {}),
@@ -476,8 +882,26 @@ export class RecordingController implements ContextFollowerTarget {
   private readRetainedSegmentTabs(
     paths: readonly string[],
   ): ReadonlyMap<number, SegmentTab> {
-    const tabs = this.captureSession.segmentTabs
+    const listed = new Set(paths)
     const retained = new Map<number, SegmentTab>()
+    for (const segment of this.captureSession.retainedSegments) {
+      if (segment.tab && listed.has(segment.path)) {
+        retained.set(segment.part, segment.tab)
+      }
+    }
+    for (const held of this.captureSession.heldSegments) {
+      const outputPath = held.spool?.path ?? held.segment.outputPath
+      if (
+        held.tab &&
+        (listed.has(outputPath) || listed.has(held.segment.recordingPath))
+      ) {
+        retained.set(held.part, held.tab)
+      }
+    }
+    if (retained.size > 0) {
+      return retained
+    }
+    const tabs = this.captureSession.segmentTabs
     for (const segmentPath of artifactPaths.collectCurrentTestSegmentPaths(
       this.captureSession.currentTestSlug,
       paths,
@@ -502,26 +926,58 @@ export class RecordingController implements ContextFollowerTarget {
     }
     const deferredTaskCount = this.media.pendingTaskCount
     this.confirmGap()
+    this.confirmUnresumedTabClose()
     await this.stopRecording()
     await this.encodeHeldSpools()
     const kept = this.captureSession.heldSegments
-    const processingFailure = await this.finalizeHeldSegmentsReportingFailure()
-    const paths = processingFailure
-      ? await this.media.findExisting(this.captureSession.filePaths)
-      : this.captureSession.recordedPaths
+    const { processingFailure, processingOperation } =
+      await this.finalizeHeldSegments()
+    const evidence = processingFailure
+      ? await this.inspectFailedProcessing(kept)
+      : undefined
+    const paths = evidence?.paths ?? this.captureSession.recordedPaths
     if (processingFailure) {
       // As in `finalizeMedia`: the files kept so far are never processed again.
       this.media.dropTasksForPaths(this.captureSession.filePaths)
     } else {
+      this.checkMissingFinalizedParts()
       this.media.keepUnmerged(kept)
     }
     const tabs = this.readRetainedSegmentTabs(paths)
     return {
       ...(this.captureFailure ? { captureFailure: this.captureFailure } : {}),
-      deferred: this.media.pendingTaskCount > deferredTaskCount,
+      ...this.processingStatus(deferredTaskCount, processingOperation),
       paths,
-      ...(processingFailure ? { processingFailure } : {}),
+      ...(processingFailure
+        ? {
+            processingFailure: evidence?.incomplete
+              ? { ...processingFailure, incomplete: true }
+              : processingFailure,
+          }
+        : {}),
       ...(tabs.size ? { tabs } : {}),
+    }
+  }
+
+  private async inspectFailedProcessing(kept: readonly HeldSegment[]) {
+    // Include held originals after a throw and check for a part lost during
+    // processing, even if the merge has already pruned its missing path.
+    const evidence = await this.media.inspectMedia(
+      this.captureSession.filePaths,
+    )
+    const incomplete =
+      !evidence.ok ||
+      evidence.valid.length < kept.length ||
+      this.captureSession.missingSegmentParts.length > 0
+    return { incomplete, paths: evidence.surviving }
+  }
+
+  private checkMissingFinalizedParts(): void {
+    const missingParts = this.captureSession.missingSegmentParts
+    if (missingParts.length > 0) {
+      this.reportCaptureFailure(
+        `Expected segment part(s) ${missingParts.join(', ')} were missing or empty during finalization; the recording is incomplete.`,
+      )
     }
   }
 
@@ -559,35 +1015,61 @@ export class RecordingController implements ContextFollowerTarget {
     }
   }
 
-  /**
-   * Finalizes the held segments of a kept recording. A processing error is
-   * returned, not thrown, so the recording can still be reported with the
-   * files it has before the error is applied.
-   */
-  private async finalizeHeldSegmentsReportingFailure(): Promise<
-    { readonly error: unknown } | undefined
-  > {
-    try {
-      await this.finalizeHeldSegments()
-      return undefined
-    } catch (error) {
-      return { error }
-    }
+  private processingStatus(
+    previousTasks: number,
+    operation: RecordingMediaFinalization['processingOperation'],
+  ): Pick<RecordingMediaFinalization, 'deferred' | 'processingOperation'> {
+    const deferred = this.media.pendingTaskCount > previousTasks
+    // A queued merge identifies itself. Other new jobs are per-part
+    // transcodes, including parts kept unmerged across a reload.
+    const processingOperation =
+      operation ?? (deferred ? 'transcode' : undefined)
+    return { deferred, ...(processingOperation ? { processingOperation } : {}) }
   }
 
-  /**
-   * Finalizes each held segment in part order. A segment stays held until its
-   * finalization returns, so one that throws is still among the recording's
-   * files, with every segment after it.
-   */
-  private async finalizeHeldSegments(): Promise<void> {
+  // A segment that throws stays held with its successors. Report the actual
+  // operation on the stopped parts, including a warn-only transcode failure.
+  private async finalizeHeldSegments(): Promise<
+    Pick<
+      RecordingMediaFinalization,
+      'processingFailure' | 'processingOperation'
+    >
+  > {
+    let processingOperation: RecordingMediaFinalization['processingOperation']
+    let processingFailure: RecordingMediaFinalization['processingFailure']
     for (const held of this.captureSession.heldSegments) {
-      await this.media.finalizeSegment(held.segment)
-      this.captureSession.releaseHeldSegment(held)
-      this.log(
-        'debug',
-        `[WdioPuppeteerVideoService] Finalized segment ${held.part.toString()} (${held.segment.outputPath})`,
-      )
+      try {
+        const result = await this.media.finalizeSegment(held.segment, held)
+        if (result === 'transcoded') {
+          processingOperation = 'transcode'
+        } else if (result === 'transcode-failed') {
+          processingFailure ??= {
+            error: new Error('Transcode failed, keeping original recording'),
+            operation: 'transcode',
+            warnOnly: true,
+          }
+        }
+        this.captureSession.releaseHeldSegment(held)
+        this.log(
+          'debug',
+          `[WdioPuppeteerVideoService] Finalized segment ${held.part.toString()} (${held.segment.outputPath})`,
+        )
+      } catch (error) {
+        return {
+          processingFailure: {
+            error,
+            operation:
+              this.captureSession.missingSegmentParts.includes(held.part) ||
+              !held.segment.transcode
+                ? 'capture'
+                : 'transcode',
+          },
+        }
+      }
+    }
+    return {
+      ...(processingOperation ? { processingOperation } : {}),
+      ...(processingFailure ? { processingFailure } : {}),
     }
   }
 
@@ -626,11 +1108,10 @@ export class RecordingController implements ContextFollowerTarget {
   private holdStoppedSegment(stopped: CaptureStopResult): void {
     const { incompleteReason, segment, streamOk } = stopped
     if (!segment) {
-      // Retention already deleted the media, but capture had failed before
-      // then: the entry and failure policy must still say so.
+      // Discarded media and files a child may still own cannot be processed.
       if (incompleteReason) {
         this.reportCaptureFailure(
-          `Discarded recording was incomplete (${incompleteReason})`,
+          `Recording was incomplete (${incompleteReason})`,
         )
       }
       return
@@ -659,10 +1140,14 @@ export class RecordingController implements ContextFollowerTarget {
       const held = this.captureSession.heldSegments
       const part = this.captureSession.currentSegment
       const tab = this.captureSession.segmentTabs.get(part)
+      this.recordingGeneration += 1
+      this.captureDisconnected = false
       this.captureFailure = undefined
+      this.closeIntents.length = 0
       this.closingContextId = undefined
       this.failedStarts.clear()
       this.unconfirmedGap = undefined
+      this.unresumedTabClose = undefined
       const { spooled } = await this.captureEngine.resetRecording()
       // The recording has ended; the next one starts with its own budget.
       this.spoolBudget = undefined
@@ -760,17 +1245,56 @@ export class RecordingController implements ContextFollowerTarget {
     )
   }
 
-  private captureWindowOperations(): CaptureWindowOperations {
+  private isSegmentingGeneration(generation: number): boolean {
+    return (
+      generation === this.recordingGeneration &&
+      !this.captureDisconnected &&
+      this.shouldSegmentWindowChanges()
+    )
+  }
+
+  private captureWindowOperations(generation: number): CaptureWindowOperations {
     return {
-      runSerialized: (task: () => Promise<void>) => this.runSerialized(task),
-      startRecording: (reason?: SegmentTabReason) =>
-        this.startRecording(reason ? { reason } : undefined),
+      runSerialized: (task: () => Promise<void>) =>
+        this.runSerialized(async () => {
+          if (!this.isSegmentingGeneration(generation)) {
+            return
+          }
+          await task()
+        }),
+      startRecording: async (reason, handle) => {
+        if (
+          !this.isSegmentingGeneration(generation) ||
+          this.isSessionShuttingDown?.() ||
+          this.captureSession.hasCapture
+        ) {
+          return
+        }
+        if (this.captureSession.currentSegmentStarted) {
+          this.captureSession.advanceSegment()
+        }
+        let started = false
+        try {
+          started = await this.startRecording({ reason })
+        } finally {
+          // Classic runs after the command, when the selected window is known.
+          if (
+            !started &&
+            !this.captureSession.hasCapture &&
+            this.isSegmentingGeneration(generation) &&
+            !this.isSessionShuttingDown?.()
+          ) {
+            this.reportTabGap(handle)
+          }
+        }
+      },
       stopRecording: () => this.stopRecording(),
     }
   }
 
   private async startRecording(target?: CaptureTarget): Promise<boolean> {
     if (
+      this.captureDisconnected ||
       !this.captureSession.browser ||
       !this.captureSession.currentTestSlug ||
       this.captureSession.recorder
@@ -816,6 +1340,7 @@ export class RecordingController implements ContextFollowerTarget {
       if (!result.started) {
         return false
       }
+      this.unresumedTabClose = undefined
       const spooling =
         spoolPath === undefined ? '' : ` (spooling frames to ${spoolPath})`
       this.log(
@@ -943,6 +1468,7 @@ export class RecordingController implements ContextFollowerTarget {
   private async reserveRecordingOutput(
     output: CaptureSegmentOutput,
   ): Promise<CaptureSegmentOutput> {
+    await checkRecordingDirectory(output.recordingPath)
     const recordingPath = await reserveArtifactPath(output.recordingPath)
     return {
       ...output,
@@ -959,6 +1485,15 @@ const NOTHING_STOPPED: CaptureStopResult = Object.freeze({
   segment: undefined,
   streamOk: false,
 })
+
+const readCloseContextArg = (args: readonly unknown[]): string | undefined => {
+  const first = args[0]
+  if (!first || typeof first !== 'object') {
+    return undefined
+  }
+  const context = (first as { readonly context?: unknown }).context
+  return typeof context === 'string' && context.length > 0 ? context : undefined
+}
 
 const replaceFileExtension = (
   filePath: string,

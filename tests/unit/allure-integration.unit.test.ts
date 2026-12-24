@@ -121,6 +121,11 @@ describe('Allure video integration', () => {
 
     expect(result.error).toBeInstanceOf(Error)
     expect(result.error?.cause).toBe(missingPeer)
+    expect(
+      (await integration.attachRetainedVideos(['again.mp4'], false)).error
+        ?.cause,
+    ).toBe(missingPeer)
+    expect(log).toHaveBeenCalledTimes(1)
     expect(log).toHaveBeenCalledWith(
       'warn',
       expect.stringContaining('Unable to load optional peer'),

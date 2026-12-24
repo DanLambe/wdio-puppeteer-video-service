@@ -24,7 +24,7 @@ export class Utf8TailBuffer {
     return this.parts.join('')
   }
 
-  private appendText(text: string): void {
+  appendText(text: string): void {
     if (text.length === 0) {
       return
     }

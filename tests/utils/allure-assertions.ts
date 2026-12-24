@@ -38,6 +38,14 @@ export const assertAllureVideoAttachments = async (options: {
         ) as AllureResult,
     ),
   )
+  if (options.expectedTitles.length === 0) {
+    assert.deepEqual(
+      results.flatMap(collectVideoAttachments),
+      [],
+      `[${options.runLabel}] Unexpected Allure video attachment`,
+    )
+    return
+  }
   const mediaFiles = await findMediaFiles(options.resultsDir, allureResultsDir)
 
   for (const expectedTitle of options.expectedTitles) {

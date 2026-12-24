@@ -20,8 +20,14 @@ import {
   SEGMENT_SWITCH_DELAY_MS,
   WINDOW_SEGMENT_COMMANDS,
 } from './constants.js'
+import { isFfmpegCloseUnconfirmed } from './ffmpeg-outcome.js'
 import { removeFileWithRetry } from './file-removal.js'
 import type { ScreencastSpool } from './frame-sink.js'
+import {
+  arePlainDirectories,
+  checkRecordingDirectory,
+} from './global-slot-directory.js'
+import { runInternal } from './internal-operation.js'
 import type { ServiceLogger } from './logging.js'
 import { describeError } from './normalization.js'
 import {
@@ -105,10 +111,25 @@ export interface CaptureResetResult {
   }
 }
 
+export type ClassicCloseReason = 'tab-closed' | 'close-failed'
+
 export interface CaptureWindowOperations {
   runSerialized(task: () => Promise<void>): Promise<void>
-  startRecording(reason?: SegmentTabReason): Promise<boolean>
+  startRecording(reason: SegmentTabReason, handle: string): Promise<void>
   stopRecording(): Promise<void>
+}
+
+/**
+ * Reports an unexpected loss of the currently attached capture (page close,
+ * CDP session detach, or Puppeteer browser disconnect), bound to the capture
+ * generation so stale events from replaced captures are ignored.
+ */
+export interface CaptureLossEvent {
+  readonly captureGeneration: number
+  readonly contextId: string | undefined
+  readonly isBrowserDisconnected: () => boolean
+  readonly isPageClosed: () => boolean
+  readonly isSessionDetached: () => boolean
 }
 
 export interface PuppeteerCaptureEngineOptions {
@@ -121,6 +142,7 @@ export interface PuppeteerCaptureEngineOptions {
   readonly fileSystem: FileSystemBoundary
   readonly getSessionToken: () => string
   readonly log: ServiceLogger
+  readonly onCaptureLost?: (event: CaptureLossEvent) => void
   readonly onConnectionFailure: (reason: string) => void
   readonly onProtocolChanged: (protocol: SessionProtocol) => void
   /**
@@ -143,14 +165,20 @@ export class PuppeteerCaptureEngine {
   private readonly fileSystem: FileSystemBoundary
   private readonly getSessionToken: () => string
   private readonly log: ServiceLogger
+  private readonly onCaptureLost:
+    | ((event: CaptureLossEvent) => void)
+    | undefined
   private readonly onConnectionFailure: (reason: string) => void
   private readonly onProtocolChanged: (protocol: SessionProtocol) => void
   private readonly reserveOutput: (plannedPath: string) => Promise<string>
   private activePage: Page | undefined
+  private captureGeneration = 0
+  private captureLostWallAt: number | undefined
   private captureStartedAt: number | undefined
   private markerCounter = 0
   private readonly session: CaptureSession
   private readonly startScreencast: PuppeteerCaptureEngineOptions['startScreencast']
+  private stopObservingCapture: (() => void) | undefined
   private readonly uuid: () => string
 
   constructor(options: PuppeteerCaptureEngineOptions) {
@@ -160,6 +188,7 @@ export class PuppeteerCaptureEngine {
     this.fileSystem = options.fileSystem
     this.getSessionToken = options.getSessionToken
     this.log = options.log
+    this.onCaptureLost = options.onCaptureLost
     this.onConnectionFailure = options.onConnectionFailure
     this.onProtocolChanged = options.onProtocolChanged
     this.reserveOutput = options.reserveOutput ?? reserveArtifactPath
@@ -185,12 +214,7 @@ export class PuppeteerCaptureEngine {
     const windowHandle =
       target.contextId ??
       (await browser.getWindowHandle().catch(() => undefined))
-    const page = await this.findPage(
-      browser,
-      puppeteerBrowser,
-      windowHandle,
-      target,
-    )
+    const page = await this.findPage(browser, puppeteerBrowser, windowHandle)
     if (!page) {
       this.log(
         'warn',
@@ -210,32 +234,37 @@ export class PuppeteerCaptureEngine {
     return this.activePage?.isClosed() ?? false
   }
 
+  /** Monotonic generation of the current capture attachment/detachment. */
+  get currentCaptureGeneration(): number {
+    return this.captureGeneration
+  }
+
   private async findPage(
     browser: Browser,
     puppeteerBrowser: PuppeteerBrowser,
     windowHandle: string | undefined,
-    target: CaptureTarget,
   ): Promise<Page | undefined> {
+    if (!browser.isBidi) {
+      return this.findSessionPage(browser, puppeteerBrowser)
+    }
+    if (!windowHandle) {
+      return undefined
+    }
     // A BiDi window handle is its top-level browsing context, whose id
     // Chromium shares with the CDP target.
-    if (browser.isBidi && windowHandle) {
-      const page = await findPageByTargetId(puppeteerBrowser, windowHandle, {
-        clock: this.clock,
-      })
-      if (page) {
-        return page
-      }
-      this.log(
-        'debug',
-        `[WdioPuppeteerVideoService] No page has the target id of browsing context ${windowHandle}; finding it by a marker instead.`,
-      )
-      // WDIO's current window is never a stand-in for a requested context,
-      // so its marker goes into that context.
-      if (target.contextId) {
-        return this.findContextPage(browser, puppeteerBrowser, target.contextId)
-      }
+    const page = await findPageByTargetId(puppeteerBrowser, windowHandle, {
+      clock: this.clock,
+    })
+    if (page) {
+      return page
     }
-    return this.findSessionPage(browser, puppeteerBrowser)
+    this.log(
+      'debug',
+      `[WdioPuppeteerVideoService] No page has the target id of browsing context ${windowHandle}; finding it by a marker instead.`,
+    )
+    // After a rejected switch WDIO's root execute can target a stale context.
+    // Mark only the handle we resolved, including on the first capture.
+    return this.findContextPage(browser, puppeteerBrowser, windowHandle)
   }
 
   private async findContextPage(
@@ -325,7 +354,13 @@ export class PuppeteerCaptureEngine {
     if (!puppeteerBrowser) {
       return
     }
-    const page = await this.findSessionPage(browser, puppeteerBrowser)
+    const page = await runInternal(async () =>
+      this.findPage(
+        browser,
+        puppeteerBrowser,
+        browser.isBidi ? await this.currentWindowHandle() : undefined,
+      ),
+    )
     if (!page) {
       return
     }
@@ -417,7 +452,13 @@ export class PuppeteerCaptureEngine {
       if (spoolPath === undefined) {
         pendingRecordingPath = output.recordingPath
       } else {
-        await this.fileSystem.mkdir(path.dirname(spoolPath))
+        const spoolDir = path.dirname(spoolPath)
+        await arePlainDirectories(
+          [path.dirname(output.recordingPath), spoolDir],
+          (unsafe) =>
+            `[WdioPuppeteerVideoService] Refusing to spool frames in ${unsafe}`,
+        )
+        await this.fileSystem.mkdir(spoolDir)
       }
       // FFmpeg reads a name that starts with `-` as an option, and one with a
       // colon as a protocol. An absolute path is neither.
@@ -464,6 +505,7 @@ export class PuppeteerCaptureEngine {
       }
 
       this.session.attachCapture({
+        page,
         recorder,
         segment: createActiveSegment(output, options.transcodeOptions),
         windowHandle,
@@ -471,11 +513,30 @@ export class PuppeteerCaptureEngine {
       })
       this.activePage = page
       this.captureStartedAt = this.clock.now()
+      this.captureLostWallAt = undefined
+      this.captureGeneration += 1
+      const puppeteerBrowser = this.session.puppeteerBrowser
+      if (puppeteerBrowser) {
+        this.observeAttachedCapture({
+          contextId: windowHandle,
+          generation: this.captureGeneration,
+          page,
+          puppeteerBrowser,
+          recorder,
+        })
+      }
       pendingRecorder = undefined
       pendingRecordingPath = undefined
       return { started: true }
     } catch (error) {
-      await this.cleanupPartialCapture(pendingRecorder, pendingRecordingPath)
+      if (pendingRecordingPath && isFfmpegCloseUnconfirmed(error)) {
+        this.log(
+          'warn',
+          `[WdioPuppeteerVideoService] FFmpeg did not confirm close after startup failed. Preserved ${pendingRecordingPath}.`,
+        )
+      } else {
+        await this.cleanupPartialCapture(pendingRecorder, pendingRecordingPath)
+      }
       throw error
     }
   }
@@ -496,7 +557,10 @@ export class PuppeteerCaptureEngine {
           description,
         )
       },
-      reserveOutput: (planned) => this.reserveOutput(planned),
+      reserveOutput: async (planned) => {
+        await checkRecordingDirectory(planned)
+        return this.reserveOutput(planned)
+      },
       warn: (message) => {
         this.log('warn', message)
       },
@@ -522,6 +586,8 @@ export class PuppeteerCaptureEngine {
   async stopCapture(
     options: Readonly<{ discard?: boolean }> = {},
   ): Promise<CaptureStopResult> {
+    this.captureGeneration += 1
+    this.detachCaptureObservers()
     const { recorder, segment } = this.session.detachCapture()
     const capturedSeconds = this.endCaptureClock()
     if (!recorder) {
@@ -531,16 +597,28 @@ export class PuppeteerCaptureEngine {
     // Read first: a spool has no encoder, and so no encoder result to check.
     const { output } = recorder
     const spool = output.kind === 'spool' ? output.spool : undefined
+    // Even a timed-out stop or discard can return while the child still owns
+    // its output. Never give such a path to retention, processing or reporting.
+    let recorderStopped = false
     if (options.discard) {
-      // Retention already decided this recording is not being kept. Frames are
-      // encoded as they are captured, so the encoding already done cannot be
-      // reclaimed; stopping gracefully would additionally drain whatever is
-      // still queued, flush, and finish writing a file that is deleted moments
-      // later. That tail is largest on a host whose encoder has fallen behind.
-      // A spool is closed by the abort before it is deleted.
+      // Retention already decided this recording is not being kept. Skip
+      // draining and flushing the remaining queue just to delete it.
       await recorder.abort()
+    } else {
+      recorderStopped = await this.stopRecorder(recorder)
+    }
+    this.logQueueStats(recorder)
+    const uncertain = !spool && recorder.ffmpegResult.closeUnconfirmed
+    if (uncertain) {
+      return {
+        capturedSeconds,
+        incompleteReason: `${uncertain.message} Preserved ${segment.recordingPath}.`,
+        segment: undefined,
+        streamOk: false,
+      }
+    }
+    if (options.discard) {
       await this.removeRecordingFile(spool?.path ?? segment.recordingPath)
-      this.logQueueStats(recorder)
       // Read after the abort, which reports an encoder exit that preceded it.
       const incompleteReason = recorder.incompleteReason
       return {
@@ -550,8 +628,6 @@ export class PuppeteerCaptureEngine {
         streamOk: true,
       }
     }
-    const recorderStopped = await this.stopRecorder(recorder)
-    this.logQueueStats(recorder)
     // A stop that missed its deadline was already reported and aborted, which
     // leaves what the encoder had written; only a completed stop has an
     // encoder result of its own to check.
@@ -575,6 +651,8 @@ export class PuppeteerCaptureEngine {
    * outcome is not known here.
    */
   async resetRecording(): Promise<CaptureResetResult> {
+    this.captureGeneration += 1
+    this.detachCaptureObservers()
     const { recorder, segment } = this.session.detachCapture()
     this.endCaptureClock()
     if (recorder) {
@@ -593,18 +671,96 @@ export class PuppeteerCaptureEngine {
     return {}
   }
 
-  private endCaptureClock(): number {
-    const startedAt = this.captureStartedAt
-    this.activePage = undefined
-    this.captureStartedAt = undefined
-    return startedAt === undefined
-      ? 0
-      : Math.max(0, this.clock.now() - startedAt) / 1_000
+  private observeAttachedCapture(params: {
+    readonly contextId: string | undefined
+    readonly generation: number
+    readonly page: Page
+    readonly puppeteerBrowser: PuppeteerBrowser
+    readonly recorder: ScreencastRecorder
+  }): void {
+    this.detachCaptureObservers()
+    const { contextId, generation, page, puppeteerBrowser, recorder } = params
+    let disposed = false
+    let browserDisconnected = puppeteerBrowser.connected === false
+    let pageClosed = page.isClosed?.() ?? false
+    let sessionDetached = false
+    let notified = false
+
+    const event: CaptureLossEvent = {
+      captureGeneration: generation,
+      contextId,
+      isBrowserDisconnected: () =>
+        browserDisconnected || puppeteerBrowser.connected === false,
+      isPageClosed: () => pageClosed || (page.isClosed?.() ?? false),
+      isSessionDetached: () => sessionDetached,
+    }
+
+    const notifyLoss = (): void => {
+      if (disposed || generation !== this.captureGeneration) {
+        return
+      }
+      recorder.markCaptureLost?.()
+      this.captureLostWallAt ??= this.clock.now()
+      if (notified) {
+        return
+      }
+      notified = true
+      this.onCaptureLost?.(event)
+    }
+
+    const onPageClose = (): void => {
+      pageClosed = true
+      notifyLoss()
+    }
+    const onBrowserDisconnected = (): void => {
+      browserDisconnected = true
+      notifyLoss()
+    }
+    const onSessionDetached = (): void => {
+      sessionDetached = true
+      notifyLoss()
+    }
+
+    page.on?.('close', onPageClose)
+    puppeteerBrowser.on?.('disconnected', onBrowserDisconnected)
+    const stopSessionWatch = recorder.observeSessionDetach?.(onSessionDetached)
+
+    this.stopObservingCapture = () => {
+      disposed = true
+      page.off?.('close', onPageClose)
+      puppeteerBrowser.off?.('disconnected', onBrowserDisconnected)
+      stopSessionWatch?.()
+    }
+
+    if (pageClosed || browserDisconnected) {
+      this.clock.queueMicrotask(notifyLoss)
+    }
   }
 
-  resetConnection(): void {
+  private detachCaptureObservers(): void {
+    const stop = this.stopObservingCapture
+    this.stopObservingCapture = undefined
+    stop?.()
+  }
+
+  private endCaptureClock(): number {
+    const startedAt = this.captureStartedAt
+    const endedAt = this.captureLostWallAt ?? this.clock.now()
+    this.activePage = undefined
+    this.captureStartedAt = undefined
+    this.captureLostWallAt = undefined
+    return startedAt === undefined
+      ? 0
+      : Math.max(0, endedAt - startedAt) / 1_000
+  }
+
+  resetConnection(
+    options: Readonly<{ preserveProtocol?: boolean }> = {},
+  ): void {
     this.session.invalidateConnection()
-    this.onProtocolChanged('unsupported')
+    if (!options.preserveProtocol) {
+      this.onProtocolChanged('unsupported')
+    }
   }
 
   async beforeWindowCommand(
@@ -620,6 +776,7 @@ export class PuppeteerCaptureEngine {
   async afterWindowCommand(
     commandName: string,
     operations: CaptureWindowOperations,
+    closeReason: ClassicCloseReason = 'tab-closed',
   ): Promise<void> {
     if (!WINDOW_SEGMENT_COMMANDS.has(commandName)) {
       return
@@ -630,7 +787,7 @@ export class PuppeteerCaptureEngine {
         return
       }
       if (commandName === 'closeWindow') {
-        await this.startAfterWindowClose(browser, operations)
+        await this.startAfterWindowClose(browser, operations, closeReason)
         return
       }
       await this.switchWindowSegment(browser, operations)
@@ -684,8 +841,18 @@ export class PuppeteerCaptureEngine {
       await this.stopRecorder(recorder, { tailFrame: false })
       // A promotion that finished before the start failed wrote elsewhere.
       const { output } = recorder
-      if (output.kind === 'encoded' && output.outputPath !== undefined) {
-        await this.removeRecordingFile(output.outputPath)
+      if (output.kind === 'encoded') {
+        const uncertain = recorder.ffmpegResult.closeUnconfirmed
+        if (uncertain) {
+          this.log(
+            'warn',
+            `[WdioPuppeteerVideoService] ${uncertain.message} Preserved ${output.outputPath ?? recordingPath}.`,
+          )
+          return
+        }
+        if (output.outputPath !== undefined) {
+          await this.removeRecordingFile(output.outputPath)
+        }
       }
     }
     if (recordingPath) {
@@ -764,13 +931,15 @@ export class PuppeteerCaptureEngine {
     if (recorder.output.kind === 'spool') {
       return true
     }
-    const { code, diagnostic, signal } = recorder.ffmpegResult
-    if (code === 0 && signal === null) {
+    const { code, diagnostic, signal, stderrError } = recorder.ffmpegResult
+    if (code === 0 && signal === null && !stderrError && !diagnostic.trim()) {
       return true
     }
     const exit = signal
       ? `was terminated by ${signal}`
-      : `exited with code ${String(code)}`
+      : code === 0
+        ? 'reported an error'
+        : `exited with code ${String(code)}`
     const details = diagnostic ? `: ${diagnostic}` : '.'
     this.log(
       'warn',
@@ -811,20 +980,20 @@ export class PuppeteerCaptureEngine {
   private async startAfterWindowClose(
     browser: Browser,
     operations: CaptureWindowOperations,
+    reason: ClassicCloseReason,
   ): Promise<void> {
     // WDIO may already have switched and resumed capture while closing a tab.
     if (this.session.hasCapture) {
       return
     }
+    this.session.setWindowHandle(undefined)
+    // A surviving tab can close or change while WebDriver settles the switch.
+    await this.clock.delay(SEGMENT_SWITCH_DELAY_MS)
     const handle = await browser.getWindowHandle().catch(() => undefined)
     const handles = await browser.getWindowHandles().catch((): string[] => [])
-    this.session.setWindowHandle(undefined)
-    if (!handle || !handles.includes(handle)) {
-      return
+    if (handle && handles.includes(handle)) {
+      await operations.startRecording(reason, handle)
     }
-    this.session.advanceSegment()
-    await this.clock.delay(SEGMENT_SWITCH_DELAY_MS)
-    await operations.startRecording('tab-closed')
   }
 
   private async switchWindowSegment(
@@ -839,13 +1008,30 @@ export class PuppeteerCaptureEngine {
       return
     }
     await operations.stopRecording()
-    this.session.advanceSegment()
-    await operations.startRecording('switch-to-window')
+    await operations.startRecording('switch-to-window', handle)
   }
 
   /** WDIO's current window, which in a BiDi session is its context id. */
   async currentWindowHandle(): Promise<string | undefined> {
-    return this.session.browser?.getWindowHandle().catch(() => undefined)
+    const browser = this.session.browser
+    if (!browser || typeof browser.getWindowHandle !== 'function') {
+      return undefined
+    }
+    return browser.getWindowHandle().catch(() => undefined)
+  }
+
+  /** Open window handles reported by WDIO, or `undefined` if unavailable. */
+  async listOpenWindowHandles(): Promise<readonly string[] | undefined> {
+    const browser = this.session.browser
+    if (!browser || typeof browser.getWindowHandles !== 'function') {
+      return undefined
+    }
+    return browser.getWindowHandles().catch(() => undefined)
+  }
+
+  /** Bounded pause allowing a closing tab's handle list or close event to settle. */
+  async waitForDetachConfirmation(): Promise<void> {
+    await this.clock.delay(50)
   }
 }
 

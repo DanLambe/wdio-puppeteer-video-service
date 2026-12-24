@@ -41,4 +41,24 @@ describe('Video Recording Service E2E Verification - Frames (BiDi)', () => {
     await expect(page.$('h1')).toHaveText('Cross-origin Iframe Fixture')
     await pauseForRecording()
   })
+
+  it('should record a tab whose cross-origin iframe is entered after a switch', async () => {
+    const page = await browser.url('/cross-origin-iframe')
+    await pauseForRecording(700)
+
+    const tab = heldContext(
+      await browser.newWindow(new URL('/static', await page.getUrl()).href),
+    )
+    await browser.switchToWindow(tab.contextId)
+    await pauseForRecording(700)
+    await browser.switchToWindow(page.contextId)
+
+    const frame = await page.frame('#cross-origin-frame')
+    await frame.$('#cross-origin-content').click()
+    await expect(frame.$('#cross-origin-content')).toHaveText(
+      'Cross-origin fixture content',
+    )
+    await pauseForRecording(700)
+    await expect(page.$('h1')).toHaveText('Cross-origin Iframe Fixture')
+  })
 })

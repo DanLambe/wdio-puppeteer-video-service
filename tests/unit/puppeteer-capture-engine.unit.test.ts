@@ -16,6 +16,7 @@ import {
 } from '../../src/service/capture.js'
 import { CaptureSession } from '../../src/service/capture-session.js'
 import type { ActiveSegment } from '../../src/service/constants.js'
+import { FfmpegCloseUnconfirmedError } from '../../src/service/ffmpeg-outcome.js'
 import { resolveServiceConfiguration } from '../../src/service/options.js'
 import { PAGE_MARKER_PROPERTY } from '../../src/service/page-lookup.js'
 import {
@@ -23,6 +24,7 @@ import {
   PuppeteerCaptureEngine,
 } from '../../src/service/puppeteer-capture-engine.js'
 import type {
+  FfmpegResult,
   ScreencastOutput,
   ScreencastQueueStats,
   ScreencastRecorder,
@@ -36,11 +38,7 @@ import type { PromotionPlan } from '../../src/service/spool-promotion.js'
 interface FakeRecorder {
   abort: ReturnType<typeof vi.fn<() => Promise<void>>>
   output: ScreencastOutput
-  ffmpegResult: {
-    code: number | null
-    diagnostic: string
-    signal: NodeJS.Signals | null
-  }
+  ffmpegResult: FfmpegResult
   frameCount: number
   incompleteReason: string | undefined
   queueStats: ScreencastQueueStats
@@ -765,6 +763,73 @@ describe('Puppeteer capture engine', () => {
     expect(harness.logs.filter(({ level }) => level === 'warn')).toEqual([])
   })
 
+  it('retains a failed startup reservation until FFmpeg close is certain', async () => {
+    const output = path.join(await createTempDir(), 'starting.webm')
+    const harness = createHarness()
+    const error = new FfmpegCloseUnconfirmedError('startup')
+    harness.startScreencast.mockRejectedValueOnce(error)
+    await expect(startCapture(harness, output)).rejects.toBe(error)
+    await expect(fs.readFile(output, 'utf8')).resolves.toBe('')
+    expect(harness.logs).toContainEqual({
+      level: 'warn',
+      message: expect.stringContaining(output),
+    })
+  })
+
+  it.each(['discard', 'reset', 'stop'] as const)(
+    'never deletes or hands off an unconfirmed live output on %s',
+    async (operation) => {
+      const output = path.join(await createTempDir(), 'owned.webm')
+      const harness = createHarness()
+      await startCapture(harness, output)
+      await encode(output, 'owned')
+      harness.recorder.ffmpegResult = {
+        code: null,
+        diagnostic: '',
+        signal: null,
+        closeUnconfirmed: new FfmpegCloseUnconfirmedError('live encoder'),
+      }
+      if (operation === 'reset') {
+        await harness.engine.resetRecording()
+        expect(harness.logs).toContainEqual({
+          level: 'warn',
+          message: expect.stringContaining(output),
+        })
+      } else {
+        await expect(
+          harness.engine.stopCapture({ discard: operation === 'discard' }),
+        ).resolves.toMatchObject({
+          segment: undefined,
+          streamOk: false,
+          incompleteReason: expect.stringContaining(output),
+        })
+      }
+      await expect(fs.readFile(output, 'utf8')).resolves.toBe('owned')
+    },
+  )
+
+  it('keeps a corrupt exit-zero live recording as unclean when diagnostics rolled out of the tail', async () => {
+    const output = path.join(await createTempDir(), 'corrupt.webm')
+    const harness = createHarness()
+    await startCapture(harness, output)
+    await encode(output, 'corrupt')
+    harness.recorder.ffmpegResult = {
+      code: 0,
+      diagnostic: '',
+      signal: null,
+      stderrError: true,
+    }
+    await expect(harness.engine.stopCapture()).resolves.toMatchObject({
+      segment: { recordingPath: output, transcode: false },
+      streamOk: false,
+    })
+    await expect(fs.readFile(output, 'utf8')).resolves.toBe('corrupt')
+    expect(harness.logs).toContainEqual({
+      level: 'warn',
+      message: expect.stringContaining('reported an error'),
+    })
+  })
+
   it('releases a partially created segment and its reserved file exactly once', async () => {
     const outputPath = path.join(await createTempDir(), 'partial.webm')
     const unlink = vi.fn(nodeFileSystem.unlink)
@@ -1057,7 +1122,7 @@ describe('Puppeteer capture engine', () => {
     const runSerialized = vi.fn(async (task: () => Promise<void>) => task())
     const operations: CaptureWindowOperations = {
       runSerialized,
-      startRecording: vi.fn(async () => true),
+      startRecording: vi.fn(async () => {}),
       stopRecording: vi.fn(async () => {}),
     }
 
@@ -1065,7 +1130,10 @@ describe('Puppeteer capture engine', () => {
     await harness.engine.afterWindowCommand('closeWindow', operations)
     expect(operations.stopRecording).toHaveBeenCalledOnce()
     expect(operations.startRecording).toHaveBeenCalledOnce()
-    expect(harness.session.currentSegment).toBe(2)
+    expect(operations.startRecording).toHaveBeenCalledWith(
+      'tab-closed',
+      'window-1',
+    )
     expect(delay).toHaveBeenCalledWith(50)
 
     harness.session.setWindowHandle('window-2')
@@ -1073,7 +1141,10 @@ describe('Puppeteer capture engine', () => {
     await harness.engine.afterWindowCommand('switchWindow', operations)
     expect(operations.stopRecording).toHaveBeenCalledTimes(2)
     expect(operations.startRecording).toHaveBeenCalledTimes(2)
-    expect(harness.session.currentSegment).toBe(3)
+    expect(operations.startRecording).toHaveBeenLastCalledWith(
+      'switch-to-window',
+      'window-3',
+    )
 
     await harness.engine.afterWindowCommand('url', operations)
     expect(runSerialized).toHaveBeenCalledTimes(3)
@@ -1092,7 +1163,7 @@ describe('Puppeteer capture engine', () => {
     harness.session.setWindowHandle('window-1')
     const operations: CaptureWindowOperations = {
       runSerialized: async (task) => task(),
-      startRecording: vi.fn(async () => true),
+      startRecording: vi.fn(async () => {}),
       stopRecording: vi.fn(async () => {}),
     }
 
@@ -1115,6 +1186,33 @@ describe('Puppeteer capture engine', () => {
     expect(operations.startRecording).toHaveBeenCalledOnce()
   })
 
+  it('checks the active survivor after the close delay and labels a rejected close', async () => {
+    let remaining = ['window-1']
+    const delay = async () => {
+      remaining = []
+    }
+    const harness = createHarness({ clock: { ...systemClock, delay } })
+    harness.browser.getWindowHandles.mockImplementation(async () => remaining)
+    const operations: CaptureWindowOperations = {
+      runSerialized: async (task) => task(),
+      startRecording: vi.fn(async () => {}),
+      stopRecording: vi.fn(async () => {}),
+    }
+    await harness.engine.afterWindowCommand('closeWindow', operations)
+    expect(operations.startRecording).not.toHaveBeenCalled()
+
+    harness.browser.getWindowHandles.mockResolvedValue(['window-1'])
+    await harness.engine.afterWindowCommand(
+      'closeWindow',
+      operations,
+      'close-failed',
+    )
+    expect(operations.startRecording).toHaveBeenCalledExactlyOnceWith(
+      'close-failed',
+      'window-1',
+    )
+  })
+
   it.each(['closed-handle', 'enumeration-failure'] as const)(
     'waits for a usable window after close with %s',
     async (mode) => {
@@ -1130,7 +1228,7 @@ describe('Puppeteer capture engine', () => {
       }
       const operations: CaptureWindowOperations = {
         runSerialized: async (task) => task(),
-        startRecording: vi.fn(async () => true),
+        startRecording: vi.fn(async () => {}),
         stopRecording: vi.fn(async () => {}),
       }
       await harness.engine.afterWindowCommand('closeWindow', operations)
@@ -1148,7 +1246,7 @@ describe('Puppeteer capture engine', () => {
     await startCapture(harness, outputPath)
     const operations: CaptureWindowOperations = {
       runSerialized: async (task) => task(),
-      startRecording: vi.fn(async () => true),
+      startRecording: vi.fn(async () => {}),
       stopRecording: vi.fn(async () => {}),
     }
     await harness.engine.afterWindowCommand('closeWindow', operations)
@@ -1351,6 +1449,18 @@ describe('Puppeteer capture engine, deferred capture', () => {
     })
     return { plannedPath, result, spoolPath }
   }
+
+  it('refuses to create a spool through a linked work directory', async () => {
+    const tempDir = await createTempDir()
+    const other = await createTempDir()
+    const harness = createHarness()
+    await fs.symlink(other, path.join(tempDir, 'spool'), 'junction')
+    await expect(startSpooled(harness, tempDir)).rejects.toThrow(
+      'Refusing to spool',
+    )
+    expect(harness.startScreencast).not.toHaveBeenCalled()
+    expect(await fs.readdir(other)).toEqual([])
+  })
 
   it('spools to a new file in a created directory and reserves no output', async () => {
     const tempDir = await createTempDir()
@@ -1584,6 +1694,20 @@ describe('Puppeteer capture engine, deferred capture', () => {
     })
   })
 
+  it('refuses to promote a spool after its output root is replaced', async () => {
+    const base = await createTempDir()
+    const outputDir = path.join(base, 'video')
+    const peer = await createTempDir()
+    const harness = createHarness()
+    const { plannedPath } = await startSpooled(harness, outputDir)
+    await fs.rename(outputDir, path.join(base, 'original'))
+    await fs.symlink(peer, outputDir, 'junction')
+    await expect(
+      promotionPlanOf(harness)?.reserveOutput(plannedPath),
+    ).rejects.toThrow('not a plain directory')
+    expect(await fs.readdir(peer)).toEqual([])
+  })
+
   it('reserves a promoted output the way a live start does by default', async () => {
     const tempDir = await createTempDir()
     const harness = createHarness()
@@ -1745,5 +1869,152 @@ describe('Puppeteer capture engine, deferred capture', () => {
 
     expect(attempts).toBe(2)
     await expect(fs.access(spoolPath)).rejects.toThrow()
+  })
+})
+
+describe('PuppeteerCaptureEngine capture loss observation', () => {
+  it.each(['close-then-detach', 'detach-then-close'] as const)(
+    'emits one loss event per capture generation and timestamps loss immediately (%s)',
+    async (order) => {
+      const tempDir = await createTempDir()
+      let now = 1_000
+      const clock: ClockBoundary = {
+        ...systemClock,
+        now: () => now,
+      }
+      const pageEmitter = new EventEmitter()
+      let closed = false
+      const page = Object.assign(pageEmitter, {
+        bringToFront: vi.fn(async () => {}),
+        evaluate: vi.fn(
+          async (callback: (property: string) => unknown, property: string) =>
+            callback(property),
+        ),
+        isClosed: () => closed,
+        setViewport: vi.fn(async () => {}),
+        viewport: vi.fn(() => ({ height: 600, width: 800 })),
+      }) as unknown as Page
+      const browserEmitter = new EventEmitter()
+      const puppeteerBrowser = Object.assign(browserEmitter, {
+        connected: true,
+        pages: vi.fn(async () => [page]),
+      })
+      const session = new CaptureSession()
+      session.setBrowser({
+        capabilities: { browserName: 'chrome', webSocketUrl: 'ws://bidi' },
+        execute: vi.fn(
+          async (
+            callback: (property: string, id: string) => void,
+            property: string,
+            id: string,
+          ) => {
+            callback(property, id)
+          },
+        ),
+        getWindowHandle: vi.fn(async () => 'tab-b'),
+        getWindowHandles: vi.fn(async () => ['tab-a']),
+        options: { hostname: 'localhost' },
+      } as never)
+
+      let detachCallback: (() => void) | undefined
+      const markCaptureLost = vi.fn(() => true)
+      const recorder = {
+        ...createRecorder(),
+        markCaptureLost,
+        observeSessionDetach: vi.fn((callback: () => void) => {
+          detachCallback = callback
+          return () => {
+            detachCallback = undefined
+          }
+        }),
+      }
+      const lostEvents: Array<
+        Parameters<
+          NonNullable<
+            ConstructorParameters<
+              typeof PuppeteerCaptureEngine
+            >[0]['onCaptureLost']
+          >
+        >[0]
+      > = []
+      const engine = new PuppeteerCaptureEngine({
+        capture: resolveServiceConfiguration({
+          capture: { framePriming: false },
+        }).options.capture,
+        clock,
+        connectPuppeteer: async () => puppeteerBrowser as never,
+        fileSystem: nodeFileSystem,
+        getSessionToken: () => 'tok',
+        log: () => {},
+        onCaptureLost: (event) => {
+          lostEvents.push(event)
+        },
+        onConnectionFailure: () => {},
+        onProtocolChanged: () => {},
+        session,
+        startScreencast: async () => recorder as never,
+        uuid: () => 'u1',
+      })
+
+      session.beginRecording('popup')
+      const segmentPath = path.join(tempDir, 'popup_part1.webm')
+      await fs.writeFile(segmentPath, '')
+      await engine.startCapture({
+        createOutput: async () => ({
+          outputFormat: 'webm',
+          outputPath: segmentPath,
+          recordingFormat: 'webm',
+          recordingPath: segmentPath,
+          transcodeEnabled: false,
+        }),
+        ffmpegPath: 'ffmpeg',
+        transcodeOptions: { deleteOriginal: true },
+      })
+
+      now = 2_000
+      if (order === 'close-then-detach') {
+        closed = true
+        pageEmitter.emit('close')
+        detachCallback?.()
+      } else {
+        detachCallback?.()
+        closed = true
+        pageEmitter.emit('close')
+      }
+
+      expect(lostEvents).toHaveLength(1)
+      expect(markCaptureLost).toHaveBeenCalledTimes(2)
+      expect(lostEvents[0]?.captureGeneration).toBe(
+        engine.currentCaptureGeneration,
+      )
+      expect(lostEvents[0]?.isPageClosed()).toBe(true)
+      expect(lostEvents[0]?.isSessionDetached()).toBe(true)
+      expect(lostEvents[0]?.isBrowserDisconnected()).toBe(false)
+
+      // Wall clock advances 5s before stopCapture(); capturedSeconds reflects
+      // the 1s before loss, not the 5s post-loss wait.
+      now = 7_000
+      const stopped = await engine.stopCapture()
+      expect(stopped.capturedSeconds).toBe(1)
+
+      // Late events from the stopped capture generation are ignored.
+      browserEmitter.emit('disconnected')
+      pageEmitter.emit('close')
+      expect(lostEvents).toHaveLength(1)
+    },
+  )
+
+  it('can invalidate a disconnected browser connection without wiping the recorded protocol', async () => {
+    const harness = createHarness()
+    await harness.engine.preparePage()
+    expect(harness.session.puppeteerBrowser).toBeDefined()
+    expect(harness.protocols).toEqual(['bidi+cdp'])
+
+    harness.engine.resetConnection({ preserveProtocol: true })
+    expect(harness.session.puppeteerBrowser).toBeUndefined()
+    expect(harness.protocols).toEqual(['bidi+cdp'])
+
+    harness.engine.resetConnection()
+    expect(harness.protocols).toEqual(['bidi+cdp', 'unsupported'])
   })
 })

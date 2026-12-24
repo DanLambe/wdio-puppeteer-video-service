@@ -1,4 +1,3 @@
-import type { FileHandle } from 'node:fs/promises'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -143,6 +142,28 @@ describe('recording slot scheduler', () => {
       cause: failure,
     })
     expect(state.activeSlots).toBe(0)
+  })
+
+  it('refuses to create post-process locks through a linked run directory', async () => {
+    await withTempDir(async (root) => {
+      const outside = path.join(root, 'outside')
+      await fs.mkdir(outside)
+      await fs.symlink(
+        outside,
+        path.join(root, 'run'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      )
+      const scheduler = new PostProcessSlotScheduler(
+        {
+          globalRecordingLockDir: root,
+          maxGlobalPostProcesses: 1,
+          runId: 'run',
+        },
+        noopLogger,
+      )
+      await expect(scheduler.acquire()).rejects.toThrow('not a plain directory')
+      expect(await fs.readdir(outside)).toEqual([])
+    })
   })
 
   it('keeps post-processing capacity independent from recording capacity', async () => {
@@ -319,41 +340,30 @@ describe('recording slot scheduler', () => {
   })
 
   it('discards a global slot candidate when metadata cannot be written', async () => {
-    const close = vi.fn(async () => {})
-    const unlink = vi.fn(async () => {})
-    const fileHandle = {
-      close,
-      stat: async () => ({
-        birthtimeMs: 1,
-        dev: 1,
-        ino: 1,
-        mtimeMs: 1,
-        size: 0,
-      }),
-      truncate: async () => {},
-      write: async () => ({ bytesWritten: 0 }),
-    } as unknown as FileHandle
-    const scheduler = new RecordingSlotScheduler(
-      { maxGlobalRecordings: 1 },
-      noopLogger,
-      {
-        fileSystem: {
-          ...nodeFileSystem,
-          openExclusive: async () => fileHandle,
-          stat: async () => ({ dev: 1, ino: 1, mtimeMs: 1, size: 0 }),
-          unlink,
+    await withTempDir(async (directory) => {
+      const slot = path.join(directory, 'slot.lock')
+      const handle = await nodeFileSystem.openExclusive(slot)
+      const close = vi.spyOn(handle, 'close')
+      vi.spyOn(handle, 'write').mockRejectedValue(new Error('disk full'))
+      const scheduler = new RecordingSlotScheduler(
+        { maxGlobalRecordings: 1 },
+        noopLogger,
+        {
+          fileSystem: {
+            ...nodeFileSystem,
+            openExclusive: async (file) =>
+              file === slot ? handle : nodeFileSystem.openExclusive(file),
+          },
         },
-      },
-    )
-
-    await expect(
-      scheduler.openOwnedGlobalSlot('slot.lock'),
-    ).rejects.toMatchObject({
-      name: 'OwnedFileLeaseOperationalError',
+      )
+      await expect(scheduler.openOwnedGlobalSlot(slot)).rejects.toMatchObject({
+        name: 'OwnedFileLeaseOperationalError',
+        cause: { message: 'disk full' },
+      })
+      expect(close).toHaveBeenCalledOnce()
+      expect(await fs.readdir(directory)).toEqual([])
+      expect(scheduler.ownsGlobalRecordingSlot).toBe(false)
     })
-    expect(close).toHaveBeenCalledOnce()
-    expect(unlink).toHaveBeenCalledWith('slot.lock')
-    expect(scheduler.ownsGlobalRecordingSlot).toBe(false)
   })
 
   it('keeps live-process slots even when their heartbeat is stale', async () => {
@@ -626,6 +636,44 @@ describe('timed in-process slot waits', () => {
 // A wait the caller has given up on must stop: a poll that kept going would
 // hold the worker's event loop open and could take a slot nobody uses.
 describe('cancelling a slot wait', () => {
+  it.each([true, false])(
+    'stops a global scan if cancelled while a slot opens (acquired: %s)',
+    async (acquired) => {
+      await withTempDir(async (tempDir) => {
+        const controller = new AbortController()
+        const scheduler = new RecordingSlotScheduler(
+          {
+            globalRecordingLockDir: tempDir,
+            maxConcurrentRecordings: 1,
+            maxGlobalRecordings: 5,
+            runId: 'cancel-scan',
+          },
+          noopLogger,
+          { inProcessState: createInProcessRecordingSlotState() },
+        )
+        const open = scheduler.openOwnedGlobalSlot.bind(scheduler)
+        const attempts = vi
+          .spyOn(scheduler, 'openOwnedGlobalSlot')
+          .mockImplementation(async (slotPath) => {
+            const result = acquired && (await open(slotPath))
+            controller.abort()
+            return result
+          })
+        try {
+          await expect(
+            scheduler.acquire({ signal: controller.signal }),
+          ).resolves.toBe(false)
+          expect(attempts).toHaveBeenCalledOnce()
+          expect(scheduler.ownsRecordingSlot).toBe(false)
+          expect(scheduler.ownsGlobalRecordingSlot).toBe(false)
+          expect(await fs.readdir(scheduler.resolveLockDir())).toEqual([])
+        } finally {
+          await scheduler.release()
+        }
+      })
+    },
+  )
+
   const sleep = (milliseconds: number): Promise<void> =>
     new Promise((resolve) => {
       setTimeout(resolve, milliseconds)
@@ -779,6 +827,23 @@ describe('cancelling a slot wait', () => {
 
     expect(settled).toBe(false)
     expect(state.waiters).toHaveLength(0)
+  })
+
+  it('does not create a lock directory for an already cancelled global wait', async () => {
+    await withTempDir(async (tempDir) => {
+      const scheduler = new RecordingSlotScheduler(
+        {
+          globalRecordingLockDir: tempDir,
+          maxGlobalRecordings: 1,
+          runId: 'cancelled',
+        },
+        noopLogger,
+      )
+      expect(
+        await scheduler.acquireGlobal(undefined, AbortSignal.abort()),
+      ).toBe(false)
+      expect(await fs.readdir(tempDir)).toEqual([])
+    })
   })
 
   it('takes no global slot when the wait is cancelled while its directory is made', async () => {

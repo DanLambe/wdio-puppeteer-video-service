@@ -9,6 +9,7 @@ import {
   nodeFileSystem,
 } from '../../src/service/boundaries.js'
 import { CaptureSession } from '../../src/service/capture-session.js'
+import { isInternalOperation } from '../../src/service/internal-operation.js'
 import { resolveServiceConfiguration } from '../../src/service/options.js'
 import { PAGE_MARKER_PROPERTY } from '../../src/service/page-lookup.js'
 import {
@@ -177,6 +178,24 @@ const createHarness = (
 }
 
 describe('PuppeteerCaptureEngine in WebDriver BiDi sessions', () => {
+  it('isolates warm-up handle reads, marker placement and asynchronous cleanup from the command hooks', async () => {
+    const harness = createHarness([createPage('other-target')])
+    const internal: boolean[] = []
+    harness.browser.getWindowHandle.mockImplementation(async () => {
+      internal.push(isInternalOperation())
+      return 'marked-0'
+    })
+    const mark = harness.browser.scriptCallFunction.getMockImplementation()
+    harness.browser.scriptCallFunction.mockImplementation(async (params) => {
+      internal.push(isInternalOperation())
+      await mark?.(params)
+    })
+    await harness.engine.warmUp()
+    await vi.waitFor(() => expect(harness.markerCalls).toHaveLength(2))
+    expect(internal).toEqual([true, true, true])
+    expect(isInternalOperation()).toBe(false)
+  })
+
   it('records the page whose target id is WDIO’s current window', async () => {
     const tabA = createPage('tab-a')
     const tabB = createPage('tab-b')
@@ -306,13 +325,49 @@ describe('PuppeteerCaptureEngine in WebDriver BiDi sessions', () => {
     )
   })
 
-  it('falls back to WDIO’s current-window marker without a requested context', async () => {
+  it('marks the inferred handle on a target miss even if WDIO would execute on another page', async () => {
+    const stale = createPage('previous')
+    const current = createPage('other-target')
+    const harness = createHarness([stale, current])
+    harness.browser.getWindowHandle.mockResolvedValue('marked-1')
+
+    await expect(harness.start()).resolves.toEqual({ started: true })
+
+    expect(harness.browser.execute).not.toHaveBeenCalled()
+    expect(harness.startScreencast).toHaveBeenCalledWith(
+      current.page,
+      expect.anything(),
+    )
+    await vi.waitFor(() => expect(harness.markerCalls).toHaveLength(2))
+    expect(current.state.marker).toBeUndefined()
+  })
+
+  it('does not guess a page when the BiDi window handle is unavailable', async () => {
+    const harness = createHarness([createPage('fallback')])
+    harness.browser.getWindowHandle.mockRejectedValueOnce(new Error('closed'))
+    await expect(harness.start()).resolves.toEqual({ started: false })
+    expect(harness.browser.scriptCallFunction).not.toHaveBeenCalled()
+    expect(harness.browser.execute).not.toHaveBeenCalled()
+    expect(harness.startScreencast).not.toHaveBeenCalled()
+  })
+
+  it('cleans up an unmatched marker without falling through to a stale current page', async () => {
+    const harness = createHarness([createPage('other-target')])
+    await expect(harness.start()).resolves.toEqual({ started: false })
+    await vi.waitFor(() => expect(harness.markerCalls).toHaveLength(2))
+    expect(harness.browser.execute).not.toHaveBeenCalled()
+    expect(harness.startScreencast).not.toHaveBeenCalled()
+  })
+
+  it('keeps the session marker for Classic', async () => {
     const unmatched = createPage('other-target')
     const harness = createHarness([unmatched])
+    harness.browser.isBidi = false
 
     await expect(harness.start()).resolves.toEqual({ started: true })
 
     expect(harness.browser.execute).toHaveBeenCalled()
+    expect(harness.browser.scriptCallFunction).not.toHaveBeenCalled()
     expect(harness.startScreencast).toHaveBeenCalledWith(
       unmatched.page,
       expect.anything(),

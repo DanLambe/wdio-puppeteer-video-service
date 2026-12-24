@@ -8,6 +8,8 @@ import {
   systemClock,
 } from './boundaries.js'
 import { GLOBAL_RECORDING_SLOT_INVALID_STALE_MS } from './constants.js'
+import { isFfmpegCloseUnconfirmed } from './ffmpeg-outcome.js'
+import { removeFileWithRetry } from './file-removal.js'
 import {
   isTransientLeaseFileError,
   type OwnedFileLease,
@@ -18,7 +20,8 @@ import {
 const RESERVATION_SUFFIX = '.wdio-reserve'
 const RESERVATION_RETRY_TIMEOUT_MS = 2_000
 const RESERVATION_RETRY_POLL_MS = 25
-const ignoreFileError = (): undefined => undefined
+const LINK_ATTEMPTS = 4
+const LINK_RETRY_MS = 50
 export const ARTIFACT_PATH_CANDIDATE_LIMIT = 1_000
 
 export class ArtifactPathExhaustedError extends Error {
@@ -59,6 +62,7 @@ export interface AtomicArtifactOptions {
 
 export interface ArtifactReservationDependencies {
   readonly clock?: ClockBoundary
+  readonly warn?: (message: string) => void
 }
 
 export const reserveArtifactPath = async (
@@ -82,6 +86,7 @@ export const reserveArtifactPath = async (
       { outputPath: candidatePath },
       nodeProcess,
       clock,
+      dependencies.warn,
     )
     if (!lease) {
       continue
@@ -105,10 +110,12 @@ export const publishAtomicArtifact = async (
   options: AtomicArtifactOptions,
 ): Promise<string | undefined> => {
   const processBoundary = options.process ?? nodeProcess
+  const clock = options.clock ?? systemClock
   const reservation = await acquireArtifactReservation(
     options.desiredPath,
     processBoundary,
-    options.clock ?? systemClock,
+    clock,
+    options.warn,
   ).catch((error: unknown) => {
     options.warn(
       `[WdioPuppeteerVideoService] Failed to reserve artifact ${options.desiredPath}: ${String(error)}`,
@@ -119,7 +126,7 @@ export const publishAtomicArtifact = async (
     return undefined
   }
 
-  let published = false
+  let preserveTemporary = false
   try {
     const produced = await options.produce(reservation.temporaryPath)
     if (!produced) {
@@ -127,8 +134,8 @@ export const publishAtomicArtifact = async (
     }
 
     const size = await fs
-      .stat(reservation.temporaryPath)
-      .then((stats) => stats.size)
+      .lstat(reservation.temporaryPath)
+      .then((stats) => (stats.isFile() ? stats.size : 0))
       .catch(() => 0)
     if (size <= 0) {
       options.warn(
@@ -145,43 +152,87 @@ export const publishAtomicArtifact = async (
       return undefined
     }
 
-    if (!(await reservation.lease.isOwner())) {
-      options.warn(
-        `[WdioPuppeteerVideoService] Refusing to publish an artifact after reservation ownership changed: ${reservation.outputPath}`,
-      )
-      return undefined
-    }
-
-    await linkArtifact(reservation.temporaryPath, reservation.outputPath)
-    published = true
+    await linkArtifact(reservation, clock, processBoundary.platform)
     options.onPublished?.(reservation.outputPath)
-    await fs.unlink(reservation.temporaryPath).catch((error: unknown) => {
-      options.warn(
-        `[WdioPuppeteerVideoService] Published artifact but could not remove its temporary link ${reservation.temporaryPath}: ${String(error)}`,
-      )
-    })
     return reservation.outputPath
   } catch (error) {
+    preserveTemporary = isFfmpegCloseUnconfirmed(error)
+    const recovery = preserveTemporary
+      ? ` Preserved temporary artifact at ${reservation.temporaryPath}.`
+      : ''
     options.warn(
-      `[WdioPuppeteerVideoService] Failed to publish artifact ${reservation.outputPath}: ${String(error)}`,
+      `[WdioPuppeteerVideoService] Failed to publish artifact ${reservation.outputPath}: ${String(error)}${recovery}`,
     )
     return undefined
   } finally {
-    if (!published) {
-      await fs.unlink(reservation.temporaryPath).catch(() => {
-        /* best-effort partial-output cleanup */
-      })
+    try {
+      if (!preserveTemporary) {
+        await removeTemporaryArtifact(
+          reservation.temporaryPath,
+          clock,
+          options.warn,
+        )
+      }
+    } finally {
+      await reservation.lease.release()
     }
-    await reservation.lease.release()
+  }
+}
+
+const removeTemporaryArtifact = async (
+  temporaryPath: string,
+  clock: ClockBoundary,
+  warn?: (message: string) => void,
+): Promise<void> => {
+  await removeFileWithRetry(
+    { clock, fileSystem: fs, log: (_level, message) => warn?.(message) },
+    temporaryPath,
+    'temporary artifact',
+  )
+}
+
+/** Retry brief Windows sharing violations only. Never copy over a destination. */
+export const linkWithRetry = async (
+  link: () => Promise<void>,
+  clock: ClockBoundary,
+  platform: NodeJS.Platform,
+): Promise<void> => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await link()
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (
+        platform !== 'win32' ||
+        attempt === LINK_ATTEMPTS ||
+        (code !== 'EBUSY' && code !== 'EPERM')
+      ) {
+        throw error
+      }
+    }
+    await clock.delay(LINK_RETRY_MS)
   }
 }
 
 const linkArtifact = async (
-  temporaryPath: string,
-  outputPath: string,
+  reservation: ArtifactReservation,
+  clock: ClockBoundary,
+  platform: NodeJS.Platform,
 ): Promise<void> => {
   try {
-    await fs.link(temporaryPath, outputPath)
+    await linkWithRetry(
+      async () => {
+        if (!(await reservation.lease.isOwner())) {
+          throw new Error(
+            'Refusing to publish an artifact after reservation ownership changed',
+          )
+        }
+        await fs.link(reservation.temporaryPath, reservation.outputPath)
+      },
+      clock,
+      platform,
+    )
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code
     if (
@@ -203,6 +254,7 @@ const acquireArtifactReservation = async (
   desiredPath: string,
   processBoundary: ProcessBoundary,
   clock: ClockBoundary,
+  warn: (message: string) => void,
 ): Promise<ArtifactReservation> => {
   await fs.mkdir(path.dirname(desiredPath), { recursive: true })
   for (
@@ -225,6 +277,7 @@ const acquireArtifactReservation = async (
       { outputPath, temporaryPath },
       processBoundary,
       clock,
+      warn,
     )
     if (!lease) {
       continue
@@ -278,6 +331,7 @@ const acquireArtifactLease = async (
   payload: ArtifactLeasePayload,
   processBoundary: ProcessBoundary,
   clock: ClockBoundary,
+  warn?: (message: string) => void,
 ): Promise<OwnedFileLease | undefined> => {
   const deadline = clock.now() + RESERVATION_RETRY_TIMEOUT_MS
   let transientFailure: unknown
@@ -288,11 +342,16 @@ const acquireArtifactLease = async (
           filePath: reservationPath,
           invalidStaleMs: GLOBAL_RECORDING_SLOT_INVALID_STALE_MS,
           onReclaimed: async (metadata) => {
-            await cleanupAbandonedArtifact(metadata, payload.outputPath)
+            await cleanupAbandonedArtifact(
+              metadata,
+              payload.outputPath,
+              clock,
+              warn,
+            )
           },
           payload,
         },
-        { process: processBoundary },
+        { clock, process: processBoundary },
       )
     } catch (error) {
       // A sharing violation or descriptor shortage is not a name collision, so
@@ -314,6 +373,8 @@ const acquireArtifactLease = async (
 const cleanupAbandonedArtifact = async (
   metadata: ParsedOwnedFileLeaseMetadata | undefined,
   expectedOutputPath: string,
+  clock: ClockBoundary,
+  warn?: (message: string) => void,
 ): Promise<void> => {
   const payload = parseArtifactLeasePayload(metadata?.payload)
   if (
@@ -323,7 +384,7 @@ const cleanupAbandonedArtifact = async (
   ) {
     return
   }
-  await fs.unlink(payload.temporaryPath).catch(ignoreFileError)
+  await removeTemporaryArtifact(payload.temporaryPath, clock, warn)
 }
 
 const parseArtifactLeasePayload = (

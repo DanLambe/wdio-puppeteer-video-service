@@ -491,3 +491,453 @@ describe('RecordingController tab following', () => {
     expect(ignoring.engine.starts).toEqual(['tab-a:start'])
   })
 })
+
+describe('RecordingController unexpected capture loss (C4 / C5)', () => {
+  const createLossHarness = (
+    options: WdioPuppeteerVideoServiceOptions = {},
+    flags: {
+      isBidi?: boolean
+      shuttingDown?: () => boolean
+      waitForDetachConfirmation?: () => Promise<void>
+    } = {},
+  ) => {
+    const resolved = resolveServiceConfiguration(options, 'linux')
+    const session = new CaptureSession()
+    session.setBrowser({ isBidi: flags.isBidi ?? true } as Browser)
+    const state = {
+      captureGeneration: 0,
+      current: 'tab-a' as string | undefined,
+      handles: ['tab-a'] as string[] | undefined,
+      starts: [] as string[],
+      resetConnections: 0,
+      closedContexts: [] as string[],
+    }
+    const startCapture = vi.fn(async (start: CaptureStartOptions) => {
+      const contextId = start.target?.contextId ?? state.current
+      state.starts.push(
+        `${contextId ?? 'none'}:${start.target?.reason ?? 'start'}`,
+      )
+      const output = await start.createOutput()
+      const recorder = {
+        incompleteReason: undefined as string | undefined,
+        markIncomplete(reason: string) {
+          this.incompleteReason ??= reason
+        },
+      }
+      session.attachCapture({
+        recorder: recorder as unknown as ScreencastRecorder,
+        segment: segmentFor(output.recordingPath),
+        windowHandle: contextId,
+        ...(start.target?.reason ? { reason: start.target.reason } : {}),
+      })
+      state.captureGeneration += 1
+      return { started: true }
+    })
+    const captureEngine: RecordingControllerOptions['captureEngine'] = {
+      afterWindowCommand: vi.fn(async () => {}),
+      beforeWindowCommand: vi.fn(async () => {}),
+      get currentCaptureGeneration() {
+        return state.captureGeneration
+      },
+      currentWindowHandle: vi.fn(async () => state.current),
+      discardSpool: vi.fn(async () => {}),
+      isRecordedPageClosed: false,
+      listOpenWindowHandles: vi.fn(async () => state.handles),
+      resetConnection: vi.fn(() => {
+        state.resetConnections += 1
+      }),
+      resetRecording: vi.fn(async () => {
+        state.captureGeneration += 1
+        session.resetRecording()
+        return {}
+      }),
+      startCapture,
+      stopCapture: vi.fn(async () => {
+        state.captureGeneration += 1
+        const { recorder, segment } = session.detachCapture()
+        const incompleteReason = (
+          recorder as unknown as { incompleteReason?: string } | undefined
+        )?.incompleteReason
+        return {
+          capturedSeconds: 1,
+          ...(incompleteReason ? { incompleteReason } : {}),
+          segment,
+          streamOk: incompleteReason === undefined,
+        }
+      }),
+      ...(flags.waitForDetachConfirmation
+        ? { waitForDetachConfirmation: flags.waitForDetachConfirmation }
+        : {}),
+    }
+    const controller = new RecordingController({
+      captureEngine,
+      captureSession: session,
+      ffmpegRuntime: {
+        ensureReady: vi.fn(async () => true),
+        resolvePath: vi.fn(() => 'ffmpeg'),
+        shouldTranscode: vi.fn(() => false),
+      },
+      getManifestRecorder: () => undefined,
+      ...(flags.shuttingDown
+        ? { isSessionShuttingDown: flags.shuttingDown }
+        : {}),
+      log: vi.fn(),
+      maxSlugLength: resolved.maxSlugLength,
+      media: {
+        dropTasksForPaths: vi.fn(),
+        finalizeSegment: vi.fn(async () => {}),
+        findExisting: vi.fn(async (paths: readonly string[]) => [...paths]),
+        keepUnmerged: vi.fn(),
+        pendingTaskCount: 0,
+      } as unknown as RecordingMediaCoordinator,
+      onContextClosed: (contextId) => {
+        state.closedContexts.push(contextId)
+      },
+      options: { ...resolved.options, outputDir: 'tab-videos' },
+      recordingSlotScheduler: {
+        acquire: vi.fn(async () => true),
+        ownsGlobalRecordingSlot: false,
+        ownsRecordingSlot: false,
+        release: vi.fn(async () => {}),
+      },
+    })
+    return { controller, session, state }
+  }
+
+  it.each(['close-first', 'detach-before-close'] as const)(
+    'resumes cleanly on verified surviving tab and evicts closed popup (%s)',
+    async (order) => {
+      const { controller, session, state } = createLossHarness()
+      await controller.startForMetadata(METADATA, 0)
+      state.handles = ['tab-a', 'tab-b']
+      await controller.followContext('tab-b', 'command')
+
+      // Popup B self-closes while root tab A stays current and open.
+      state.handles = ['tab-a']
+      state.current = 'tab-a'
+      controller.handleCaptureLoss({
+        captureGeneration: state.captureGeneration,
+        contextId: 'tab-b',
+        isBrowserDisconnected: () => false,
+        isPageClosed: () => order === 'close-first',
+        isSessionDetached: () => order === 'detach-before-close',
+      })
+      await controller.runSerialized(async () => {})
+
+      expect(state.closedContexts).toEqual(['tab-b'])
+      expect(state.starts).toEqual([
+        'tab-a:start',
+        'tab-b:command',
+        'tab-a:tab-closed',
+      ])
+      expect(controller.hasActiveCapture).toBe(true)
+      expect(controller.recordedContextId).toBe('tab-a')
+      expect(session.currentSegment).toBe(3)
+      const finalized = await controller.finalizeMedia(true, true)
+      expect(finalized.captureFailure).toBeUndefined()
+    },
+  )
+
+  it('marks recording incomplete, invalidates connection, and blocks mid-recording reconnect on browser disconnect', async () => {
+    const { controller, state } = createLossHarness()
+    await controller.startForMetadata(METADATA, 0)
+
+    controller.handleCaptureLoss({
+      captureGeneration: state.captureGeneration,
+      contextId: 'tab-a',
+      isBrowserDisconnected: () => true,
+      isPageClosed: () => false,
+      isSessionDetached: () => true,
+    })
+    await controller.runSerialized(async () => {})
+
+    expect(state.resetConnections).toBe(1)
+    expect(controller.hasActiveCapture).toBe(false)
+
+    // Subsequent commands in the same recording do not silently reconnect.
+    await controller.followContext('tab-a', 'command')
+    expect(state.starts).toEqual(['tab-a:start'])
+
+    const finalized = await controller.finalizeMedia(true, true)
+    expect(finalized.captureFailure).toContain('disconnected')
+
+    // Next recording in the same worker starts cleanly.
+    await controller.reset()
+    await controller.startForMetadata(
+      { ...METADATA, hashInput: 'next', testNameToken: 'next test' },
+      0,
+    )
+    expect(controller.hasActiveCapture).toBe(true)
+    const nextFinalized = await controller.finalizeMedia(true, true)
+    expect(nextFinalized.captureFailure).toBeUndefined()
+  })
+
+  it('marks recording incomplete on unexpected CDP detach of a still-open tab', async () => {
+    const { controller, state } = createLossHarness()
+    await controller.startForMetadata(METADATA, 0)
+
+    controller.handleCaptureLoss({
+      captureGeneration: state.captureGeneration,
+      contextId: 'tab-a',
+      isBrowserDisconnected: () => false,
+      isPageClosed: () => false,
+      isSessionDetached: () => true,
+    })
+    await controller.runSerialized(async () => {})
+
+    expect(state.closedContexts).toEqual([])
+    expect(controller.hasActiveCapture).toBe(false)
+    const finalized = await controller.finalizeMedia(true, true)
+    expect(finalized.captureFailure).toContain('CDP session detached')
+  })
+
+  it('marks recording incomplete when the recorded tab closes with no surviving tab', async () => {
+    const { controller, state } = createLossHarness()
+    await controller.startForMetadata(METADATA, 0)
+    state.handles = []
+    state.current = undefined
+
+    controller.handleCaptureLoss({
+      captureGeneration: state.captureGeneration,
+      contextId: 'tab-a',
+      isBrowserDisconnected: () => false,
+      isPageClosed: () => true,
+      isSessionDetached: () => true,
+    })
+    await controller.runSerialized(async () => {})
+
+    expect(state.closedContexts).toEqual(['tab-a'])
+    expect(controller.hasActiveCapture).toBe(false)
+    const finalized = await controller.finalizeMedia(true, true)
+    expect(finalized.captureFailure).toContain('no surviving tab')
+  })
+
+  it('waits on Classic self-close if a survivor exists and marks incomplete only if capture never resumes', async () => {
+    const { controller, state } = createLossHarness({}, { isBidi: false })
+    await controller.startForMetadata(METADATA, 0)
+    state.handles = ['tab-a']
+    state.current = undefined
+
+    controller.handleCaptureLoss({
+      captureGeneration: state.captureGeneration,
+      contextId: 'tab-b',
+      isBrowserDisconnected: () => false,
+      isPageClosed: () => true,
+      isSessionDetached: () => false,
+    })
+    await controller.runSerialized(async () => {})
+    expect(controller.hasActiveCapture).toBe(false)
+
+    // Without a subsequent switch, finalizeMedia confirms capture-incomplete.
+    const unresumed = await controller.finalizeMedia(true, true)
+    expect(unresumed.captureFailure).toContain('did not resume')
+
+    // With a subsequent switch/resume on the survivor, recording completes cleanly.
+    await controller.reset()
+    state.current = 'tab-a'
+    await controller.startForMetadata(
+      { ...METADATA, hashInput: 'resumed', testNameToken: 'resumed' },
+      0,
+    )
+    state.handles = ['tab-a']
+    state.current = undefined
+    controller.handleCaptureLoss({
+      captureGeneration: state.captureGeneration,
+      contextId: 'tab-b',
+      isBrowserDisconnected: () => false,
+      isPageClosed: () => true,
+      isSessionDetached: () => false,
+    })
+    await controller.runSerialized(async () => {})
+    state.current = 'tab-a'
+    await controller.followContext('tab-a', 'switch-to-window')
+    const resumed = await controller.finalizeMedia(true, true)
+    expect(resumed.captureFailure).toBeUndefined()
+  })
+
+  it('ignores stale capture-generation loss events and avoids false failures on expected shutdown or targeted intentional close', async () => {
+    let shuttingDown = false
+    const { controller, state } = createLossHarness(
+      {},
+      {
+        shuttingDown: () => shuttingDown,
+      },
+    )
+    await controller.startForMetadata(METADATA, 0)
+    const staleGeneration = state.captureGeneration
+    state.handles = ['tab-a', 'tab-b']
+    await controller.followContext('tab-b', 'command')
+
+    // Stale loss from segment 1 does nothing to segment 2.
+    controller.handleCaptureLoss({
+      captureGeneration: staleGeneration,
+      contextId: 'tab-a',
+      isBrowserDisconnected: () => true,
+      isPageClosed: () => true,
+      isSessionDetached: () => true,
+    })
+    await controller.runSerialized(async () => {})
+    expect(controller.hasActiveCapture).toBe(true)
+    expect(state.resetConnections).toBe(0)
+
+    // Expected shutdown (deleteSession / reload / teardown) invalidates a
+    // disconnected browser without marking capture-incomplete.
+    shuttingDown = true
+    controller.handleCaptureLoss({
+      captureGeneration: state.captureGeneration,
+      contextId: 'tab-b',
+      isBrowserDisconnected: () => true,
+      isPageClosed: () => false,
+      isSessionDetached: () => true,
+    })
+    await controller.runSerialized(async () => {})
+    expect(state.resetConnections).toBe(1)
+    expect(
+      (await controller.finalizeMedia(true, true)).captureFailure,
+    ).toBeUndefined()
+
+    // Intentional closeWindow targeting the recorded tab stops cleanly even if
+    // afterCommand completes before queued capture-loss classification runs.
+    await controller.reset()
+    shuttingDown = false
+    state.current = 'tab-a'
+    state.handles = ['tab-a', 'tab-b']
+    await controller.startForMetadata(
+      { ...METADATA, hashInput: 'close', testNameToken: 'intentional close' },
+      0,
+    )
+    await controller.beginIntentionalClose('closeWindow', [])
+    state.current = undefined
+    state.handles = ['tab-b', 'tab-c']
+    controller.handleCaptureLoss({
+      captureGeneration: state.captureGeneration,
+      contextId: 'tab-a',
+      isBrowserDisconnected: () => false,
+      isPageClosed: () => true,
+      isSessionDetached: () => true,
+    })
+    controller.finishIntentionalClose('closeWindow', [], undefined)
+    await controller.runSerialized(async () => {})
+    expect(controller.hasActiveCapture).toBe(false)
+    expect(
+      (await controller.finalizeMedia(true, true)).captureFailure,
+    ).toBeUndefined()
+  })
+
+  it('binds close intent to target window and retires rejected closes (A5)', async () => {
+    const { controller, state } = createLossHarness({
+      recording: { windowChanges: 'ignore' },
+    })
+
+    // Closing B (both early and late afterCommand) must NOT mask loss of A.
+    for (const order of ['early', 'late'] as const) {
+      state.current = 'tab-a'
+      state.handles = ['tab-a', 'tab-b']
+      await controller.startForMetadata(
+        {
+          ...METADATA,
+          hashInput: `other-${order}`,
+          testNameToken: `other ${order}`,
+        },
+        0,
+      )
+      await controller.beginIntentionalClose('closeWindow', [])
+      await controller.beginIntentionalClose('browsingContextClose', [
+        { context: 'tab-b' },
+      ])
+      controller.handleCaptureLoss({
+        captureGeneration: state.captureGeneration,
+        contextId: 'tab-a',
+        isBrowserDisconnected: () => false,
+        isPageClosed: () => true,
+        isSessionDetached: () => true,
+      })
+      if (order === 'early') {
+        controller.finishIntentionalClose(
+          'browsingContextClose',
+          [{ context: 'tab-b' }],
+          undefined,
+        )
+        controller.finishIntentionalClose('closeWindow', [], undefined)
+      }
+      await controller.runSerialized(async () => {})
+      if (order === 'late') {
+        controller.finishIntentionalClose(
+          'browsingContextClose',
+          [{ context: 'tab-b' }],
+          undefined,
+        )
+        controller.finishIntentionalClose('closeWindow', [], undefined)
+      }
+      expect(
+        (await controller.finalizeMedia(true, true)).captureFailure,
+      ).toContain('closed unexpectedly')
+      await controller.reset()
+    }
+
+    // Rejected close retires intent so subsequent loss still fails capture.
+    state.current = 'tab-a'
+    state.handles = ['tab-a', 'tab-b']
+    await controller.startForMetadata(
+      { ...METADATA, hashInput: 'rejected', testNameToken: 'rejected close' },
+      0,
+    )
+    await controller.beginIntentionalClose('browsingContextClose', [
+      { context: 'tab-a' },
+    ])
+    controller.finishIntentionalClose(
+      'browsingContextClose',
+      [{ context: 'tab-a' }],
+      new Error('refused'),
+    )
+    controller.handleCaptureLoss({
+      captureGeneration: state.captureGeneration,
+      contextId: 'tab-a',
+      isBrowserDisconnected: () => false,
+      isPageClosed: () => true,
+      isSessionDetached: () => true,
+    })
+    await controller.runSerialized(async () => {})
+    expect(
+      (await controller.finalizeMedia(true, true)).captureFailure,
+    ).toContain('closed unexpectedly')
+  })
+
+  it('rechecks handles once before classifying a detach-first loss as a live-tab detach', async () => {
+    let rechecked = false
+    const { controller, state } = createLossHarness(
+      {},
+      {
+        waitForDetachConfirmation: async () => {
+          rechecked = true
+          // Target disappears from handles during the bounded confirmation pause.
+          state.handles = ['tab-a']
+          state.current = 'tab-a'
+        },
+      },
+    )
+    await controller.startForMetadata(METADATA, 0)
+    state.handles = ['tab-a', 'tab-b']
+    await controller.followContext('tab-b', 'command')
+
+    controller.handleCaptureLoss({
+      captureGeneration: state.captureGeneration,
+      contextId: 'tab-b',
+      isBrowserDisconnected: () => false,
+      isPageClosed: () => false,
+      isSessionDetached: () => true,
+    })
+    await controller.runSerialized(async () => {})
+
+    expect(rechecked).toBe(true)
+    expect(state.closedContexts).toEqual(['tab-b'])
+    expect(state.starts).toEqual([
+      'tab-a:start',
+      'tab-b:command',
+      'tab-a:tab-closed',
+    ])
+    expect(
+      (await controller.finalizeMedia(true, true)).captureFailure,
+    ).toBeUndefined()
+  })
+})

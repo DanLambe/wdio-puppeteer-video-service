@@ -27,13 +27,13 @@ export interface FrameSink {
   readonly writable: boolean
   /** Stops taking bytes at once, discarding any not yet delivered. */
   abort(): Promise<void>
-  /** Delivers every byte written, then closes. Never rejects. */
+  /** Waits for delivery and close, or the end of a concurrent bounded abort. */
   end(): Promise<void>
   /** Startup handed the sink to a recorder. */
   markStarted(): void
   throwIfFailed(): void
-  /** Resolves once buffered bytes drain, or the sink closes. */
-  waitForDrain(): Promise<void>
+  /** Resolves once buffered bytes drain, the sink stops, or the caller cancels. */
+  waitForDrain(signal?: AbortSignal): Promise<void>
   /** Returns `false` when the caller should wait for drain. */
   write(chunk: Buffer): boolean
 }
@@ -43,6 +43,7 @@ export class EncoderSink implements FrameSink {
   readonly kind = 'encoder'
   private readonly child: ChildProcess
   private readonly encoder: ScreencastEncoder
+  private readonly stopped = new AbortController()
   private ending = false
   private aborting = false
 
@@ -53,6 +54,9 @@ export class EncoderSink implements FrameSink {
   ) {
     this.child = child
     this.encoder = new ScreencastEncoder(child, dependencies, starting)
+    // A process can exit with no corresponding stdin event. Observe it once
+    // per encoder, never once per write on a long-lived promise.
+    void this.encoder.failed.then(() => this.stopped.abort())
   }
 
   get closed(): Promise<void> {
@@ -78,8 +82,19 @@ export class EncoderSink implements FrameSink {
   get failure(): string | undefined {
     const exited =
       this.child.exitCode !== null || this.child.signalCode !== null
-    if (this.ending || this.aborting || !exited) {
+    if (this.aborting) {
       return undefined
+    }
+    if (this.ending) {
+      return this.encoder.processError?.message
+    }
+    if (!exited) {
+      return (
+        this.encoder.processError?.message ??
+        (this.writable
+          ? undefined
+          : 'FFmpeg closed its input before the recording was stopped.')
+      )
     }
     const { code, diagnostic, signal } = this.encoder.result
     const exit = signal
@@ -91,7 +106,12 @@ export class EncoderSink implements FrameSink {
 
   get writable(): boolean {
     const stdin = this.child.stdin
-    return Boolean(stdin && !stdin.writableEnded && !stdin.destroyed)
+    return Boolean(
+      stdin &&
+        !stdin.writableEnded &&
+        !stdin.destroyed &&
+        !this.stopped.signal.aborted,
+    )
   }
 
   write(chunk: Buffer): boolean {
@@ -102,22 +122,23 @@ export class EncoderSink implements FrameSink {
     return stdin.write(chunk)
   }
 
-  async waitForDrain(): Promise<void> {
+  async waitForDrain(signal?: AbortSignal): Promise<void> {
     const stdin = this.child.stdin
     if (!stdin) {
       return
     }
-    await waitForStreamDrain(stdin, this.encoder.closed)
+    await waitForStreamDrain(stdin, this.stopped.signal, signal)
   }
 
   async end(): Promise<void> {
     this.ending = true
     this.child.stdin?.end()
-    await this.encoder.closed
+    await this.encoder.completed
   }
 
   abort(): Promise<void> {
     this.aborting = true
+    this.stopped.abort()
     return this.encoder.abort()
   }
 
@@ -175,7 +196,8 @@ export class SpoolSink implements FrameSink {
   private error: Error | undefined
   private aborting: Promise<void> | undefined
   private accepted = 0
-  private flushWaiters: Array<() => void> = []
+  private readonly flushWaiters = new Set<() => void>()
+  private readonly stopped = new AbortController()
   private opened = false
   private closedState = false
 
@@ -200,6 +222,7 @@ export class SpoolSink implements FrameSink {
     })
     stream.once('close', () => {
       this.closedState = true
+      this.stopped.abort()
       closed.resolve()
       this.onFlushed()
     })
@@ -248,11 +271,11 @@ export class SpoolSink implements FrameSink {
   }
 
   get writable(): boolean {
-    return this.stream.writable
+    return this.stream.writable && !this.stopped.signal.aborted
   }
 
   write(chunk: Buffer): boolean {
-    if (!this.stream.writable) {
+    if (!this.writable) {
       return false
     }
     this.accepted += chunk.length
@@ -263,17 +286,23 @@ export class SpoolSink implements FrameSink {
    * Resolves once the file system has taken another write, or the file has
    * closed. A caller that finds bytes still buffered waits here for them.
    */
-  waitForFlush(): Promise<void> {
-    if (this.closedState) {
+  waitForFlush(signal?: AbortSignal): Promise<void> {
+    if (!this.writable || signal?.aborted || this.bytesBuffered === 0) {
       return Promise.resolve()
     }
     return new Promise((resolve) => {
-      this.flushWaiters.push(resolve)
+      const done = (): void => {
+        this.flushWaiters.delete(done)
+        signal?.removeEventListener('abort', done)
+        resolve()
+      }
+      this.flushWaiters.add(done)
+      signal?.addEventListener('abort', done)
     })
   }
 
-  async waitForDrain(): Promise<void> {
-    await waitForStreamDrain(this.stream, this.closed)
+  waitForDrain(signal?: AbortSignal): Promise<void> {
+    return waitForStreamDrain(this.stream, this.stopped.signal, signal)
   }
 
   async end(): Promise<void> {
@@ -299,6 +328,8 @@ export class SpoolSink implements FrameSink {
   }
 
   private async close(): Promise<void> {
+    this.stopped.abort()
+    this.onFlushed()
     this.stream.destroy()
     const expired = Promise.withResolvers<void>()
     const timer = this.clock.setTimeout(expired.resolve, SPOOL_CLOSE_TIMEOUT_MS)
@@ -313,9 +344,7 @@ export class SpoolSink implements FrameSink {
   // Every write is told when it has been taken, so a waiter never misses one
   // that was already in flight.
   private readonly onFlushed = (): void => {
-    const waiters = this.flushWaiters
-    this.flushWaiters = []
-    for (const resolve of waiters) {
+    for (const resolve of this.flushWaiters) {
       resolve()
     }
   }
@@ -330,23 +359,44 @@ export class SpoolSink implements FrameSink {
       { cause: error },
     )
     this.failedState.resolve(this.error)
+    this.stopped.abort()
+    this.onFlushed()
   }
 }
 
 /** One sink of either kind, as the recorder holds it. */
 export type ScreencastSink = EncoderSink | SpoolSink
 
-const waitForStreamDrain = async (
+const waitForStreamDrain = (
   stream: Writable,
-  closed: Promise<void>,
+  stopped: AbortSignal,
+  signal?: AbortSignal,
 ): Promise<void> => {
-  const { promise, resolve } = Promise.withResolvers<void>()
-  stream.once('drain', resolve)
-  stream.once('close', resolve)
-  try {
-    await Promise.race([promise, closed])
-  } finally {
-    stream.off('drain', resolve)
-    stream.off('close', resolve)
+  // A drain, error or close can precede the wait. Neither a stream nor a
+  // cancellation signal replays an event a waiter missed.
+  if (
+    !stream.writable ||
+    !stream.writableNeedDrain ||
+    stopped.aborted ||
+    signal?.aborted
+  ) {
+    return Promise.resolve()
   }
+  return new Promise((resolve) => {
+    const done = (): void => {
+      stream.off('drain', done)
+      stream.off('finish', done)
+      stream.off('close', done)
+      stream.off('error', done)
+      stopped.removeEventListener('abort', done)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    stream.on('drain', done)
+    stream.on('finish', done)
+    stream.on('close', done)
+    stream.on('error', done)
+    stopped.addEventListener('abort', done)
+    signal?.addEventListener('abort', done)
+  })
 }

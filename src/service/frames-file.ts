@@ -3,7 +3,9 @@ import path from 'node:path'
 import {
   ARTIFACT_PATH_CANDIDATE_LIMIT,
   getCollisionPath,
+  linkWithRetry,
 } from './artifact-integrity.js'
+import { type ClockBoundary, systemClock } from './boundaries.js'
 
 export const FRAMES_EXTENSION = '.frames.mkv'
 
@@ -19,7 +21,9 @@ export type FramesFileMove =
   | { readonly error: unknown }
 
 export interface FramesFileMoveOptions {
+  readonly clock?: ClockBoundary
   readonly linkFile: LinkFile
+  readonly platform?: NodeJS.Platform
   /** The segment the frames belong to: its name and directory are used. */
   readonly plannedPath: string
   /** Removes the spool's own name once the frames file exists. */
@@ -43,10 +47,12 @@ const isSameFile = async (
 ): Promise<boolean> => {
   try {
     const [spool, frames] = await Promise.all([
-      fs.stat(spoolPath, { bigint: true }),
-      fs.stat(framesPath, { bigint: true }),
+      fs.lstat(spoolPath, { bigint: true }),
+      fs.lstat(framesPath, { bigint: true }),
     ])
     return (
+      spool.isFile() &&
+      frames.isFile() &&
       spool.ino !== 0n &&
       spool.nlink >= 2n &&
       spool.dev === frames.dev &&
@@ -73,6 +79,15 @@ const isSameFile = async (
 export const moveSpoolToFramesFile = async (
   options: FramesFileMoveOptions,
 ): Promise<FramesFileMove> => {
+  try {
+    if (!(await fs.lstat(options.spoolPath)).isFile()) {
+      return {
+        error: new Error(`Not a regular spool file: ${options.spoolPath}`),
+      }
+    }
+  } catch (error) {
+    return { error }
+  }
   for (
     let collisionIndex = 1;
     collisionIndex <= ARTIFACT_PATH_CANDIDATE_LIMIT;
@@ -87,7 +102,11 @@ export const moveSpoolToFramesFile = async (
     try {
       // A second name in the same directory tree: nothing is copied, and an
       // existing file is never replaced.
-      await options.linkFile(options.spoolPath, framesPath)
+      await linkWithRetry(
+        () => options.linkFile(options.spoolPath, framesPath),
+        options.clock ?? systemClock,
+        options.platform ?? process.platform,
+      )
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
         return { error }

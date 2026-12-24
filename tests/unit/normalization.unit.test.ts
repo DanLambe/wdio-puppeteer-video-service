@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
+  computeMaxSlugLength,
   describeError,
   getEffectiveMaxFilenameLength,
   normalizeMergeOptions,
   normalizePatternList,
   normalizeTranscodeOptions,
 } from '../../src/service/normalization.js'
+import { resolveServiceConfiguration } from '../../src/service/options.js'
 
 describe('normalization helpers', () => {
   it('normalizeTranscodeOptions applies defaults and keeps only valid option shapes', () => {
@@ -74,9 +76,9 @@ describe('normalization helpers', () => {
     expect(normalizePatternList(undefined)).toEqual([])
   })
 
-  it('applies platform filename defaults and exhausted Windows path budgets', () => {
+  it('applies platform defaults and diagnoses impossible Windows components', () => {
     expect(getEffectiveMaxFilenameLength({ outputDir: '' }, 'linux')).toBe(255)
-    expect(
+    expect(() =>
       getEffectiveMaxFilenameLength(
         {
           maxFileNameLength: 100,
@@ -84,7 +86,65 @@ describe('normalization helpers', () => {
         },
         'win32',
       ),
-    ).toBe(100)
+    ).toThrow(/outputDir.*255.*shorter/u)
+  })
+
+  it.each(['linux', 'darwin'] as const)(
+    'counts UTF-8 bytes per outputDir component on %s',
+    (platform) => {
+      const resolve = (part: string) =>
+        resolveServiceConfiguration(
+          { outputDir: `/video/${part}/artifacts` },
+          platform,
+        )
+      expect(() => resolve('a'.repeat(256))).toThrow(
+        /outputDir.*255 bytes.*shorter/u,
+      )
+      expect(() => resolve('é'.repeat(128))).toThrow(
+        /outputDir.*255 bytes.*shorter/u,
+      )
+      expect(() => resolve(`${'é'.repeat(127)}a`)).not.toThrow()
+    },
+  )
+
+  it('counts Windows components in UTF-16 units', () => {
+    const resolve = (part: string) =>
+      resolveServiceConfiguration(
+        { outputDir: `C:/video/${part}/artifacts` },
+        'win32',
+      )
+    expect(() => resolve('é'.repeat(255))).not.toThrow()
+    expect(() => resolve('🎥'.repeat(128))).toThrow(/outputDir.*255.*shorter/u)
+  })
+
+  it.each(['linux', 'win32'] as const)(
+    'keeps direct filename and slug budgets usable on %s',
+    (platform) => {
+      const outputDir = 'C:/v'
+      for (const maxFileNameLength of [-1, 0, 10, 29.9]) {
+        const options = { outputDir, maxFileNameLength }
+        expect(getEffectiveMaxFilenameLength(options, platform)).toBe(30)
+        expect(computeMaxSlugLength(options, platform)).toBe(16)
+      }
+      const fractional = { outputDir, maxFileNameLength: 50.9 }
+      expect(getEffectiveMaxFilenameLength(fractional, platform)).toBe(50)
+      expect(computeMaxSlugLength(fractional, platform)).toBe(36)
+      for (const maxFileNameLength of [Number.NaN, Infinity, -Infinity]) {
+        expect(
+          getEffectiveMaxFilenameLength(
+            { outputDir, maxFileNameLength },
+            platform,
+          ),
+        ).toBe(platform === 'win32' ? 180 : 255)
+      }
+    },
+  )
+
+  it('normalizes outputDir before calculating the Windows path budget', () => {
+    const outputDir = `C:/${'x'.repeat(90)}`
+    expect(
+      computeMaxSlugLength({ outputDir: ` ${outputDir}  ` }, 'win32'),
+    ).toBe(computeMaxSlugLength({ outputDir }, 'win32'))
   })
 
   it('describes string and primitive errors without losing their value', () => {

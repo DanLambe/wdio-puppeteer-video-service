@@ -54,6 +54,7 @@ const readVideoSize: ReadVideoSize = async (filePath) => {
 }
 
 export class AllureVideoIntegration {
+  private loadFailure: AllureAttachmentFailure | undefined
   private apiTask: Promise<AllureAttachmentApi> | undefined
   private readonly options: AllureVideoIntegrationOptions
   private readonly log: IntegrationLogger
@@ -95,10 +96,11 @@ export class AllureVideoIntegration {
     try {
       api = await this.getApi()
     } catch (error) {
-      return this.failure(
+      this.loadFailure ??= this.failure(
         'Unable to load optional peer @wdio/allure-reporter',
         error,
       )
+      return this.loadFailure
     }
 
     const attachedPaths: string[] = []

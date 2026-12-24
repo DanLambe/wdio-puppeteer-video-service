@@ -604,6 +604,35 @@ describe('recoverOrphanedSpools', () => {
     expect(await fs.readFile(recovered)).toEqual(stream)
   })
 
+  it.each([1, 2])(
+    'identifies each hold marker and conversion command for %i held spools',
+    async (count) => {
+      for (let part = 1; part <= count; part++) {
+        await writeSpool(spoolName('checkout', part, part), withFrames())
+        await fs.writeFile(
+          path.join(runDirectory(), `.hold-${testSpoolUuid(part)}`),
+          '',
+        )
+      }
+      const result = await recover()
+      expect(result?.left).toHaveLength(count)
+      const [warning] = warnings()
+      expect(warning).toContain(
+        count === 1 ? 'stays where it is' : 'stay where they are',
+      )
+      for (let part = 1; part <= count; part++) {
+        expect(warning).toContain(`.hold-${testSpoolUuid(part)}`)
+        const spool = path.join(
+          runDirectory(),
+          spoolName('checkout', part, part),
+        )
+        expect(warning).toContain(`ffmpeg -i "${spool}"`)
+        expect(warning).toContain(`checkout_part${part}.converted.webm`)
+        expect(await exists(spool)).toBe(true)
+      }
+    },
+  )
+
   it('leaves a spool that cannot be moved, warns, and keeps the directory', async () => {
     const stream = withFrames()
     const spoolPath = await writeSpool(spoolName('checkout', 1), stream)
@@ -628,6 +657,12 @@ describe('recoverOrphanedSpools', () => {
     expect(warnings()).toHaveLength(1)
     expect(warnings()[0]).toContain(spoolPath)
     expect(warnings()[0]).toContain('could not be recovered')
+    expect(warnings()[0]).toContain(`ffmpeg -i "${spoolPath}"`)
+    const next = await recover()
+    expect(next?.recovered).toEqual([
+      path.join(outputDir, 'checkout_part1.frames.mkv'),
+    ])
+    expect(next?.directoryRemoved).toBe(true)
   })
 
   it('moves what it can and leaves only the spool that failed', async () => {
@@ -729,6 +764,18 @@ describe('recoverOrphanedSpools', () => {
           level === 'debug' && message.includes('not frame spools'),
       ),
     ).toBe(true)
+  })
+
+  it('accepts an empty spool directory already removed by another cleanup', async () => {
+    await writeSpool(spoolName('a', 1), headerOnly())
+    const result = await recover({
+      removeDirectory: async (directory) => {
+        await fs.rmdir(directory)
+        await fs.rmdir(directory)
+      },
+    })
+    expect(result?.directoryRemoved).toBe(true)
+    expect(await exists(spoolRoot())).toBe(false)
   })
 
   it('rethrows an unexpected failure to remove the directory after reporting the frames', async () => {

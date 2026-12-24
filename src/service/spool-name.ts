@@ -5,7 +5,13 @@
 // `<slug>_part<N>.<uuid>.mkv`: a slug as `sanitizeFileToken` makes it, a
 // segment number from 1, and a UUID as `randomUUID` returns it.
 const SPOOL_FILE_NAME =
-  /^([a-z\d_]+_part[1-9]\d*)\.[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.mkv$/u
+  /^([a-z\d_]+_part[1-9]\d*)\.([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\.mkv$/u
+
+/** A short sibling marker tells the launcher that FFmpeg may still own this spool. */
+export const spoolHoldName = (fileName: string): string | undefined => {
+  const uuid = SPOOL_FILE_NAME.exec(fileName)?.[2]
+  return uuid === undefined ? undefined : `.hold-${uuid}`
+}
 
 export interface SpoolFileNameParts {
   readonly part: number

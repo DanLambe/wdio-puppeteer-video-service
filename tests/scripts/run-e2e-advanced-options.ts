@@ -19,8 +19,7 @@ import {
   terminalColor,
 } from '../utils/segment-colors.js'
 import {
-  findTabProvenanceProblems,
-  readEntryTabs,
+  returnsAfterClosingTab,
   type TabStep,
   toTabSteps,
 } from '../utils/tab-provenance.js'
@@ -48,14 +47,6 @@ type AdvancedMode =
   | 'tail-frame'
   | 'session-reload'
   | 'session-reload-spec'
-
-// Each test moves tab twice: part 1 on the first tab, part 2 on the second,
-// part 3 back on the first.
-const RETAINED_TAB_STEPS = JSON.stringify([
-  [1, 'start'],
-  [2, 'switch-to-window'],
-  [1, 'switch-to-window'],
-])
 
 const assertRetentionEntries = async (resultsDir: string): Promise<void> => {
   const manifestValue: unknown = JSON.parse(
@@ -97,9 +88,7 @@ const assertRetentionEntries = async (resultsDir: string): Promise<void> => {
     retainedEntry.processing.operation !== 'transcode' ||
     parts.map((part) => part?.[1]).join() !== '1,2,3' ||
     segments.some((segment) => segment.mimeType !== 'video/mp4') ||
-    JSON.stringify(toTabSteps(readEntryTabs(retainedEntry))) !==
-      RETAINED_TAB_STEPS ||
-    findTabProvenanceProblems(retainedEntry).length > 0
+    !returnsAfterClosingTab(retainedEntry)
   ) {
     throw new Error(
       `[e2e:advanced] failing retention entry should keep three transcoded parts with their tabs, got ${JSON.stringify(retainedEntry?.capture)}`,
@@ -124,6 +113,16 @@ const assertFailureBurstEntries = async (resultsDir: string): Promise<void> => {
       `[e2e:advanced] failure-burst mode expected three entries, got ${entries.length.toString()}`,
     )
   }
+  assert.deepEqual(
+    new Set(entries.map((entry) => entry.test?.name)),
+    new Set(
+      ['A', 'B', 'C'].map(
+        (worker) =>
+          `should keep every part when worker ${worker} fails with the others`,
+      ),
+    ),
+    'Expected a retained recording for each failing worker',
+  )
   for (const entry of entries) {
     const parts = entry.capture.segments.map(
       (segment) => /_part(\d+)\.webm$/u.exec(segment.path)?.[1],
@@ -132,8 +131,7 @@ const assertFailureBurstEntries = async (resultsDir: string): Promise<void> => {
       entry.capture.decision !== 'recorded' ||
       entry.result !== 'failed' ||
       parts.join() !== '1,2,3' ||
-      JSON.stringify(toTabSteps(readEntryTabs(entry))) !== RETAINED_TAB_STEPS ||
-      findTabProvenanceProblems(entry).length > 0
+      !returnsAfterClosingTab(entry)
     ) {
       throw new Error(
         `[e2e:advanced] failure-burst entry should keep three WebM parts with their tabs, got ${JSON.stringify(entry.capture)}`,
@@ -335,7 +333,7 @@ const assertSessionReloadSpecEntries = async (
   )
   assert.ok(skipped)
   assert.match(skipped, /data-status="(?:skipped|pending)"/u)
-  assert.match(skipped, /No spec recording was active/u)
+  assert.match(skipped, /No recording hook ran for this outcome/u)
   assert.doesNotMatch(skipped, /<video|<source/u)
   assert.equal(new Set(listed).size, 2)
   const passthrough = resolveTimestampPassthroughArgs(
@@ -526,6 +524,16 @@ const runMode = async (
   )
   await assertSpoolDirectoryRemoved(resultsDir)
 
+  if (isTagFilterMode && environment.ffmpegDetection.available) {
+    await assertAllureVideoAttachments({
+      resultsDir,
+      expectedTitles:
+        mode === 'include-tag'
+          ? ['cucumber style should keep scenario name in video filename']
+          : [],
+      runLabel: `advanced-${mode}-allure`,
+    })
+  }
   if (mode === 'retention') {
     await assertRetentionEntries(resultsDir)
   }

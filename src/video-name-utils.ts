@@ -83,37 +83,27 @@ export const buildTestSlugFromMetadata = (
     : ''
   const suffixToken = `${sessionPrefix}${shortHash}${metadata.retryToken}`
 
-  if (suffixToken.length >= options.maxSlugLength) {
+  const baseBudget = options.maxSlugLength - suffixToken.length - 1
+  if (baseBudget < 1) {
     return buildOverflowSlug(shortHash, metadata.retryToken, options)
   }
 
-  const baseBudget = Math.max(1, options.maxSlugLength - suffixToken.length - 1)
-  const baseCandidate = sanitizeFileToken(metadata.testNameToken, baseBudget)
-  const fallbackCandidate =
-    sanitizeFileToken(metadata.fileToken, Math.min(40, baseBudget)) || 'test'
-
-  if (options.fileNameOverflowStrategy === 'session') {
-    const preferredBase = baseCandidate || fallbackCandidate
-    const preferred = `${preferredBase}_${suffixToken}`
-    if (preferred.length <= options.maxSlugLength) {
-      return preferred
-    }
+  const truncate = options.fileNameOverflowStrategy === 'truncate'
+  const base =
+    sanitizeFileToken(
+      metadata.testNameToken,
+      truncate ? baseBudget : undefined,
+    ) ||
+    sanitizeFileToken(
+      metadata.fileToken,
+      truncate ? Math.min(40, baseBudget) : undefined,
+    ) ||
+    'test'
+  if (base.length > baseBudget) {
     return buildOverflowSlug(shortHash, metadata.retryToken, options)
   }
 
-  const selectedBase = baseCandidate || fallbackCandidate
-  const slug = `${selectedBase}_${suffixToken}`
-  if (slug.length <= options.maxSlugLength) {
-    return slug
-  }
-
-  const trimmedBase = sanitizeFileToken(selectedBase, baseBudget)
-  const trimmedSlug = `${trimmedBase || fallbackCandidate}_${suffixToken}`
-  if (trimmedSlug.length <= options.maxSlugLength) {
-    return trimmedSlug
-  }
-
-  return buildOverflowSlug(shortHash, metadata.retryToken, options)
+  return `${base}_${suffixToken}`
 }
 
 export const collectSlugMetadata = (
@@ -181,7 +171,7 @@ export const reserveUniqueSlug = (
 
 export const sanitizeFileToken = (
   value: string | undefined,
-  maxLength: number,
+  maxLength: number = Number.POSITIVE_INFINITY,
 ): string => {
   const input = (value ?? '').toLowerCase()
   if (!input) {

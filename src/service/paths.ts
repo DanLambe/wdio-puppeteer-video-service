@@ -9,6 +9,9 @@ import {
  * Path and filename helpers for segment and merged video artifacts.
  */
 
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+
 export const collectCurrentTestSegmentPaths = (
   currentTestSlug: string,
   recordedSegments: Iterable<string>,
@@ -17,9 +20,11 @@ export const collectCurrentTestSegmentPaths = (
     return []
   }
 
-  const segmentPrefix = `${currentTestSlug}_part`
+  const segmentPattern = new RegExp(
+    `^${escapeRegExp(currentTestSlug)}(?:_run\\d+)?_part\\d+\\.`,
+  )
   return [...recordedSegments]
-    .filter((filePath) => path.basename(filePath).startsWith(segmentPrefix))
+    .filter((filePath) => segmentPattern.test(path.basename(filePath)))
     .sort(
       (leftPath, rightPath) =>
         extractPartNumber(leftPath) - extractPartNumber(rightPath),

@@ -193,12 +193,23 @@ the same way, such as "Tab 2 · test command" or "Tabs 1 → 2 → 1" for a merg
   service's `logLevel: 'trace'` it logs each of these decisions as
   "Tab decision #n".
 - **The entry is `failed` with `capture-incomplete`.** The test drove a tab
-  whose recording could not start. Each tab gets two consecutive attempts; the
-  service warns with the tab's id. Segments recorded before and after the gap
-  are kept.
+  whose recording could not start. Classic and BiDi sessions both report
+  these gaps. BiDi allows two consecutive start attempts per tab. The service
+  warns with the tab's id and retains segments according to the retention policy.
+  In a Classic session the tab may be one that `switchWindow` only passed
+  through while matching a URL, title or window name. Pass a window handle to
+  `switchWindow` or `switchToWindow` to go directly to the tab you want.
 - **A segment starts on the wrong tab just after `switchToWindow`.** A switch
   the browser rejects returns recording to WebdriverIO's current window, with
-  reason `switch-failed`.
+  reason `switch-failed` if the service had already moved away. When Puppeteer
+  confirms the requested tab has closed, the current segment continues.
+- **Root `browser.execute()` reports a missing context after a rejected switch.**
+  We reproduced [WebdriverIO #16385](https://github.com/webdriverio/webdriverio/pull/16385)
+  on BiDi with 10.1.0 and 10.2.0, including with recording disabled. The stale
+  context can persist into the next test. Switch explicitly to a known open
+  handle before running another root script, or use a held tab's `execute`.
+  For BiDi page matching the service marks the resolved context directly if
+  CDP target IDs differ. If it cannot verify that page, it skips the capture.
 - **Classic sessions** (`'wdio:enforceWebDriverClassic': true`) follow window
   commands only, as 1.x did. Commands on a held browsing context do not move
   recording there.
@@ -330,10 +341,25 @@ either `processing.timing`, and none of them is merged.
   was replayed into it. The recording keeps spooling and is encoded when its
   test ends; this is a warning, not a failure, unless the disk limits above
   follow.
-- `Discarded recording was incomplete (…)`: retention discarded a passing test's
-  video, but its capture had already failed for one of the reasons above. The
-  manifest records the failure without segments, so the cause stays visible even
-  though no video is kept.
+- `Recording was incomplete (…)` means the capture failed and the affected
+  segment cannot be processed. Retention may already have discarded it, or
+  FFmpeg may still have the file open. Check the reason in the warning.
+
+## FFmpeg reported errors or did not confirm close
+
+Live encoding, deferred encoding and output validation run with FFmpeg's
+error-only logging. A decoder can drop frames and exit with code zero.
+The service treats nonblank error output anywhere in one of those jobs as
+a failure, even if the message has scrolled out of the diagnostic tail.
+Metadata probes and custom transcode arguments can produce ordinary
+diagnostics, so this check applies to the separate validation pass.
+
+After forced termination the service waits up to 500 ms for the child to
+close. If close is unconfirmed, it leaves potentially open files in place
+and withholds the result from publication. Check the warning for the affected
+paths. A deferred spool with a sibling `.hold-<uuid>` marker is excluded
+from automatic launcher recovery. Confirm that FFmpeg has stopped before
+converting the spool manually or removing the marker and leftover files.
 
 ## A deferred recording left a `.frames.mkv` file
 
@@ -403,12 +429,13 @@ Give tests distinct full titles, and do not rely on case alone to tell them apar
 ## Merge or transcode fails
 
 The service preserves source recordings and removes unpublished temporary
-output. Enable debug logging, inspect the FFmpeg command/error, and verify free
+output once FFmpeg has closed. Enable debug logging, inspect the FFmpeg command/error, and verify free
 disk space and codec support. Increase `processing.ffmpeg.timeoutMs` only when
 the operation is demonstrably healthy but slow.
 
 Final output publication uses a hard link so a concurrent worker can never
-overwrite an existing artifact. FAT/exFAT, some network shares, container bind
+overwrite an existing artifact. Windows sharing errors (`EBUSY` and `EPERM`)
+get up to three retries at 50 ms intervals. FAT/exFAT, some network shares, container bind
 mounts, or restricted filesystems may reject hard links. Move `outputDir` to a
 local hard-link-capable filesystem when diagnostics report an unsupported link
 operation. The service preserves the source recording in this case.
@@ -441,6 +468,14 @@ removing its directory. A later invocation uses fresh capacity. Normal launcher
 completion removes only its own run directory, including after manifest/report
 errors. If the launcher crashes, its old directory may remain but cannot block
 a new run. Remove abandoned directories only after confirming their runs ended.
+
+During recovery, `.wl-<hash>` is a guard directory containing one owner's
+randomly named marker. A private `.ws-<token>` directory can remain after a
+crash before publication. It does not block the next attempt. Leave both
+directories alone during a run. Use plain directories for service-owned
+paths. The launcher resolves an existing linked `outputDir` or external
+`concurrency.lockDir` at startup. Links and Windows junctions below those
+roots are refused during cleanup.
 
 Permission, read/write, and directory failures are operational errors, not busy
 slots. A faulty candidate does not abandon the wait for other healthy-but-busy
@@ -510,11 +545,24 @@ must be diagnosed from the preserved source media and FFmpeg logs.
 
 The launcher preserves existing valid run records in `manifest.json`. A
 truncated, malformed, or unsupported future-schema manifest is not overwritten;
-manifest aggregation and report generation warn and stop under
-`failurePolicy: 'warn'`, or fail the run under `'error'`. Move the invalid file
-aside, inspect or recover it, and rerun to create a new manifest. Long-lived
+manifest aggregation and report generation stop with a warning under
+`failurePolicy: 'warn'`, or with an error under `'error'`. WebdriverIO logs that
+error and keeps the tests' exit code, so check the manifest to fail a CI job
+([recipe](README.md#failing-ci-when-a-recording-is-missing)). Move the invalid
+file aside, inspect or recover it, and rerun to create a new manifest. Long-lived
 output directories accumulate run records until the manifest is archived or
 removed explicitly.
+
+If the launcher loses ownership of the manifest lock before publication, it
+keeps the last published manifest and the pending journals. Inspect the lock
+owner and check for other processes replacing files under `outputDir`.
+Keep the service's work directories and files beneath `outputDir` free of
+links. If a previous launcher died while holding the manifest lock, a new
+launcher with the same PID can reclaim an older lock and recovery guard
+when their timestamps clearly predate this process. Use local storage within
+one host and PID namespace for concurrent runs.
+The reporter's file name must be a single component without `/`
+or `\`.
 
 ## Windows path or filename errors
 

@@ -2,6 +2,7 @@ import { readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { emptyDir } from 'fs-extra'
 import WdioPuppeteerVideoReporter from '../src/reporter.js'
+import { computeMaxSlugLength } from '../src/service/normalization.js'
 import type { WdioPuppeteerVideoServiceOptions } from '../src/types.js'
 import {
   assertNoSpoolsLeft,
@@ -12,6 +13,7 @@ import { requireFixtureBaseUrl } from './utils/fixture-environment.js'
 import { videoServiceModulePath } from './utils/service-module.js'
 import {
   assertVideoArtifacts,
+  createVideoTitleMatcher,
   listVideoArtifacts,
 } from './utils/video-artifact-assertions.js'
 
@@ -117,6 +119,10 @@ const resultsDir = path.resolve(
 )
 // Unset, the service's default; set by the runner to cover each capture mode.
 const captureEncoding = readCaptureEncoding()
+const maxSlugLength = computeMaxSlugLength({
+  outputDir: resultsDir,
+  captureEncoding,
+})
 const globalRecordingLockDir = path.join(resultsDir, '.global-recording-locks')
 
 const modeSpecs: Record<AdvancedMode, string[]> = {
@@ -167,18 +173,20 @@ const modeSpecs: Record<AdvancedMode, string[]> = {
   ],
 }
 
+const fullTitle =
+  'Advanced E2E - Filename Style unique title token should not appear for session style modes'
+const retainedTitle = 'should retain an intentionally failed recording'
+const specTitle = 'spec level recording spec'
 const modeExpectedTitles: Record<AdvancedMode, string[]> = {
   retry: ['should record only when retry attempt executes'],
   'spec-file-retry': [
     'should record only when spec file retry worker executes',
   ],
-  'spec-level': ['spec level recording spec'],
+  'spec-level': [specTitle],
   'no-segment': [
     'should keep one segment when window switching segmentation is disabled',
   ],
-  'test-full-style': [
-    'Advanced E2E - Filename Style unique title token should not appear for session style modes',
-  ],
+  'test-full-style': [fullTitle],
   'session-style': ['session style placeholder'],
   'session-full-style': ['session full style placeholder'],
   'deferred-merge': [
@@ -187,7 +195,7 @@ const modeExpectedTitles: Record<AdvancedMode, string[]> = {
   ],
   'include-spec': ['should execute when spec filter mode is configured'],
   'exclude-spec': [],
-  retention: ['should retain an intentionally failed recording'],
+  retention: [retainedTitle],
   'global-concurrency': [
     'should record global concurrency worker A',
     'should record global concurrency worker B',
@@ -412,9 +420,9 @@ const assertSpecLevelMode = (artifactNames: string[]): void => {
       `[wdio:e2e:advanced] spec-level mode expected exactly 1 artifact but found ${artifactNames.length}: ${artifactNames.join(', ')}`,
     )
   }
-  if (!artifactName.startsWith('spec_level_recording_spec_')) {
+  if (!createVideoTitleMatcher(specTitle, maxSlugLength)(artifactName)) {
     throw new Error(
-      `[wdio:e2e:advanced] spec-level artifact should use spec token prefix, got ${artifactName}`,
+      `[wdio:e2e:advanced] spec-level artifact does not match the spec's filename budget, got ${artifactName}`,
     )
   }
 }
@@ -458,13 +466,7 @@ const assertSessionStyleMode = (artifactNames: string[]): void => {
 }
 
 const assertTestFullStyleMode = (artifactNames: string[]): void => {
-  const hasMissingSuitePrefix = artifactNames.some(
-    (fileName) =>
-      !fileName.startsWith(
-        'advanced_e2e_filename_style_unique_title_token_should_not_appear_for_session_style_modes_',
-      ),
-  )
-  if (hasMissingSuitePrefix) {
+  if (!artifactNames.every(createVideoTitleMatcher(fullTitle, maxSlugLength))) {
     throw new Error(
       `[wdio:e2e:advanced] test-full-style mode found artifact without the expected suite-aware name: ${artifactNames.join(', ')}`,
     )
@@ -518,12 +520,10 @@ const assertExcludeSpecMode = (artifactNames: string[]): void => {
 
 // Only the failed test's three tab segments remain, each transcoded.
 const assertRetentionMode = (artifactNames: string[]): void => {
+  const matches = createVideoTitleMatcher(retainedTitle, maxSlugLength)
   const parts = artifactNames
-    .map(
-      (fileName) =>
-        /^should_retain_an_intentionally_failed_recording_.*_part(\d)\.mp4$/u.exec(
-          fileName,
-        )?.[1] ?? '?',
+    .map((fileName) =>
+      matches(fileName) ? (/_part(\d)\.mp4$/u.exec(fileName)?.[1] ?? '?') : '?',
     )
     .sort((left, right) => left.localeCompare(right))
   if (parts.join() !== '1,2,3') {
@@ -563,18 +563,18 @@ const assertFfmpegFailureMode = (artifactNames: string[]): void => {
   }
 }
 
-// Every failing worker's three parts are kept as WebM; none is lost.
+// A long Windows output path can truncate the title before the worker letter.
+// Group by the full slug here. The runner verifies worker names in the manifest.
 const assertFailureBurstMode = (artifactNames: string[]): void => {
-  const parts = ['a', 'b', 'c'].map(
-    (worker) =>
-      artifactNames.filter((fileName) =>
-        new RegExp(
-          `^should_keep_every_part_when_worker_${worker}_fails_with_the_others_.*_part[1-3]\\.webm$`,
-          'u',
-        ).test(fileName),
-      ).length,
+  const slugs = new Set(
+    artifactNames.map((name) => name.replace(/_part[1-3]\.webm$/u, '')),
   )
-  if (parts.join() !== '3,3,3' || artifactNames.length !== 9) {
+  const complete = [...slugs].every((slug) =>
+    [1, 2, 3].every((part) =>
+      artifactNames.includes(`${slug}_part${part}.webm`),
+    ),
+  )
+  if (artifactNames.length !== 9 || slugs.size !== 3 || !complete) {
     throw new Error(
       `[wdio:e2e:advanced] failure-burst mode expected three WebM parts per worker but found ${artifactNames.length}: ${artifactNames.join(', ')}`,
     )
@@ -700,6 +700,7 @@ export const config: WebdriverIO.Config = {
     await assertVideoArtifacts({
       resultsDir,
       expectedTitles: modeExpectedTitles[mode],
+      maxSlugLength,
       expectVideos: expectModeVideos,
       expectZeroVideos: modeExpectsNoVideos,
       mergeSegmentsEnabled: mergedArtifactsExpected,

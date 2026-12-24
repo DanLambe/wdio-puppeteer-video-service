@@ -151,6 +151,7 @@ export const resolveServiceConfiguration = (
       {
         maxFileNameLength: resolvedOptions.artifacts.naming.maxLength,
         outputDir: resolvedOptions.outputDir,
+        captureEncoding: resolvedOptions.capture.encoding,
       },
       platform,
     ),
