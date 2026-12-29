@@ -160,6 +160,11 @@ const waitForState = async (
   await vi.waitFor(() => {
     expect(promotion.state).toBe(state)
   })
+  if (state === 'failed') {
+    // Failure is visible before output cleanup and its warning finish.
+    // Once failed, cancel only waits for that work to complete.
+    await promotion.cancel()
+  }
 }
 
 describe('spool promotion replay', () => {
@@ -391,7 +396,6 @@ describe('spool promotion failure', () => {
     const promotion = harness.promotionFor(spool)
     promotion.start()
     await waitForState(promotion, 'failed')
-    await settle()
 
     expect(harness.warnings).toHaveLength(1)
     expect(harness.warnings[0]).toContain(harness.planned)

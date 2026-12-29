@@ -7,6 +7,12 @@ const pauseForRecording = async (ms = 1200) => {
 // Each tab paints one solid color, so the runner can decode which tab every
 // segment recorded. The tests drive held browsing contexts without switching.
 describe('Video Recording Service E2E Verification - Tab Following (BiDi)', () => {
+  beforeEach(async () => {
+    // Recording starts before the test navigates. A previous test's last
+    // color must not count as a tab when the first navigation is slow.
+    await browser.url('about:blank')
+  })
+
   it('should follow root and held tab refreshes', async () => {
     const root = await browser.url('/color/red')
     await pauseForRecording()

@@ -4,6 +4,7 @@
 
 ### Patch Changes
 
+- Direct MP4 recording now writes one-second fragments so completed fragments remain playable if the encoder is killed during capture.
 - 76e6821: Harden capture lifecycle ownership, disconnection handling, and multi-segment merges:
 
   - **Unexpected tab close and CDP/browser disconnect recovery:** When a recorded popup closes itself outside explicit close commands, capture ends at the exact close timestamp without post-close padding, evicts the closed context from tab tracking, and resumes on a verified surviving tab (or marks the recording `capture-incomplete` when no surviving tab can be verified). When Puppeteer disconnects unexpectedly, capture stops immediately at loss time, preserves captured footage, invalidates the dead connection for subsequent tests, and reports `capture-incomplete` rather than stretching the held frame into a seemingly healthy recording. When a CDP session detaches unexpectedly on an open tab, capture stops immediately at loss time, preserves captured footage, and reports `capture-incomplete` while keeping a still-connected browser intact for subsequent captures. Targeted close-intent tracking preserves explicit `browsingContextClose` and `closeWindow` commands without letting unrelated closes mask another tab's loss, and delayed context reads invalidated by eviction or reset are discarded before mutating tab selection.

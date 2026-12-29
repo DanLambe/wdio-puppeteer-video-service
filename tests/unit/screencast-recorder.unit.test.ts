@@ -340,7 +340,7 @@ describe('screencast recorder FFmpeg arguments', () => {
     ])
   })
 
-  it('keeps the Matroska cluster flags out of direct MP4 output', () => {
+  it('flushes one-second fragments for recovery of interrupted direct MP4 output', () => {
     const args = createFfmpegArguments(
       { ...options, format: 'mp4', outputPath: 'segment.mp4' },
       { width: 1280, height: 720 },
@@ -348,7 +348,17 @@ describe('screencast recorder FFmpeg arguments', () => {
     )
     expect(args.slice(-2)).toEqual(['-y', 'segment.mp4'])
     expect(args).not.toContain('-cluster_time_limit')
-    expect(args).not.toContain('-flush_packets')
+    const output = args.slice(args.indexOf('-movflags'))
+    expect(output.slice(0, 8)).toEqual([
+      '-movflags',
+      'hybrid_fragmented',
+      '-frag_duration',
+      '1000000',
+      '-f',
+      'mp4',
+      '-flush_packets',
+      '1',
+    ])
   })
 
   it('applies crop and scale in the same filter order as Puppeteer', () => {
