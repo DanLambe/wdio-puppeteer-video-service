@@ -230,12 +230,17 @@ describe('manifest runtime', () => {
   })
 
   it('records media metadata, normalized paths, timings, and private session hash', async () => {
-    const outputDir = await createTempDir()
-    const artifactPath = path.join(outputDir, 'nested', 'recording.webm')
+    const { context, recorder, readDimensions } = await createRecorder(
+      await createTempDir(),
+    )
+    // Workers receive the launcher's resolved root, even for a Windows short path.
+    const artifactPath = path.join(
+      context.outputDir,
+      'nested',
+      'recording.webm',
+    )
     await fs.mkdir(path.dirname(artifactPath), { recursive: true })
     await fs.writeFile(artifactPath, Buffer.alloc(64))
-    const { context, recorder, readDimensions } =
-      await createRecorder(outputDir)
     readDimensions.mockResolvedValue({ width: 640, height: 360 })
 
     await recorder.beginEntity({
@@ -311,12 +316,16 @@ describe('manifest runtime', () => {
   it.each(['relative', 'absolute'] as const)(
     'resolves %s filesystem paths without duplicating outputDir, including deferred reuse',
     async (pathStyle) => {
-      const outputDir = await createTempDir()
-      const artifactPath = path.join(outputDir, 'nested', 'recording.webm')
+      const { context, recorder, readDimensions } = await createRecorder(
+        await createTempDir(),
+      )
+      const artifactPath = path.join(
+        context.outputDir,
+        'nested',
+        'recording.webm',
+      )
       await fs.mkdir(path.dirname(artifactPath), { recursive: true })
       await fs.writeFile(artifactPath, 'retained-media')
-      const { context, recorder, readDimensions } =
-        await createRecorder(outputDir)
       const filePath =
         pathStyle === 'relative'
           ? path.relative(process.cwd(), artifactPath)

@@ -287,7 +287,7 @@ describe('WdioPuppeteerVideoLauncher', () => {
       expect(recoverOrphanedSpools).toHaveBeenCalledOnce()
       expect(recoverOrphanedSpools).toHaveBeenCalledWith({
         log: expect.any(Function),
-        outputDir,
+        outputDir: await fs.realpath(outputDir),
         runId: 'current-run',
       })
     })

@@ -90,6 +90,11 @@ export const createFfmpegArguments = (
           'passthrough',
           '-movflags',
           'hybrid_fragmented',
+          // Flush a fragment each second, even when VP9 emits no new
+          // keyframe. An interrupted encode needs the initial movie header
+          // and complete fragments on disk before the normal MP4 rewrite.
+          '-frag_duration',
+          '1000000',
           '-f',
           'mp4',
         ]
@@ -102,9 +107,8 @@ export const createFfmpegArguments = (
           // about a second of what it had encoded.
           '-cluster_time_limit',
           '1000',
-          '-flush_packets',
-          '1',
         ],
+    ['-flush_packets', '1'],
     ['-vf', filters.join()],
     // Replaces the empty file that reserved the path.
     ['-y', options.outputPath],
