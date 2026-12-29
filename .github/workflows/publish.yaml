@@ -83,8 +83,15 @@ jobs:
       - name: Install Dependencies Without Scripts
         run: corepack npm ci --ignore-scripts
 
+      - name: Check Install Script Approvals
+        run: corepack npm run check:install-scripts
+
       - name: Verify npm Signatures
         run: corepack npm run audit:signatures
+
+      # The spool recovery tests in release:check need a real FFmpeg binary.
+      - name: Rebuild Required Binary Dependencies
+        run: corepack npm rebuild esbuild ffmpeg-static
 
       - name: Run Release Checks
         run: corepack npm run release:check

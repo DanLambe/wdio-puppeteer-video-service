@@ -144,6 +144,20 @@ describe('install script policy in CI', () => {
     )
   })
 
+  it('verifies dependencies before rebuilding FFmpeg for the publish workflow', async () => {
+    const jobs = splitJobs(await readWorkflow('publish.yaml'))
+    const job = jobs.get('verify-and-pack') ?? ''
+    const install = job.indexOf('npm ci --ignore-scripts')
+    const approvals = job.indexOf('npm run check:install-scripts')
+    const signatures = job.indexOf('npm run audit:signatures')
+    const rebuild = job.indexOf('npm rebuild esbuild ffmpeg-static')
+    expect(install).toBeGreaterThan(-1)
+    expect(approvals).toBeGreaterThan(install)
+    expect(signatures).toBeGreaterThan(install)
+    expect(rebuild).toBeGreaterThan(Math.max(approvals, signatures))
+    expect(job.indexOf('npm run release:check')).toBeGreaterThan(rebuild)
+  })
+
   it('runs every capture encoding on both platforms', async () => {
     const pullRequest = splitJobs(
       await readWorkflow('pull-request-checks.yaml'),
